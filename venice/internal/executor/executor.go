@@ -433,7 +433,16 @@ func formatAssistantToolCalls(calls []openAIToolCall) string {
 
 // toolReminder repeats the call format right before the answer: in long contexts
 // GLM falls back to its native <tool_call> syntax, which Venice cuts off unseen.
-const toolReminder = `(Tool reminder: to call a tool, reply with only {"tool_calls":[{"name":"tool_name","arguments":{}}]}. "arguments" is a JSON object, never a string. Put all calls in that one object. Never use <tool_call> tags.)`
+//
+// No text sent to the model may spell out a cut marker (see veniceCutMarkers):
+// Venice ends the whole stream where the model writes one, in the reasoning
+// too, and thinking models quote the instructions they weigh. "Never use
+// <tool_call> tags" here made Qwen end its turn mid-thought in long chats.
+const toolReminder = `(Tool reminder: to call a tool, reply with only {"tool_calls":[{"name":"tool_name","arguments":{}}]}. "arguments" is a JSON object, never a string. Put all calls in that one object. Never use XML-style tool tags.)`
+
+// veniceCutMarkers are strings at which Venice ends the response stream, as
+// probed against Venice's web chat: the model's output stops right before them.
+var veniceCutMarkers = []string{"<tool_call>", "<function="}
 
 // toolReminderFor adds the offered tool names to the reminder. In long chats the
 // tool list in the system prompt lies far back, and models then guess names.
@@ -445,8 +454,30 @@ func toolReminderFor(req openAIRequest) string {
 	return strings.TrimSuffix(toolReminder, ")") + " Tool names: " + strings.Join(names, ", ") + ".)"
 }
 
-// toolRepairPrompt asks once more for a call that Venice cut off.
-const toolRepairPrompt = `Your tool call did not arrive. Reply with only this JSON and nothing else, with valid braces: {"tool_calls":[{"name":"<tool>","arguments":{<args>}}]}`
+// toolRepairPrompt asks once more for a call that Venice cut off. It asks for
+// the planned step: "Your tool call did not arrive" alone read like a format
+// test, and Qwen answered it with Bash `echo "tool test"`.
+const toolRepairPrompt = `Your previous reply was cut off before its tool call, so the user's task did not move on. Make the tool call for the next step of the user's task now, as you planned it; this is not a test of the format. Reply with only this JSON and nothing else, with valid braces: {"tool_calls":[{"name":"<tool>","arguments":{<args>}}]}`
+
+// repairPlanLimit bounds the reasoning tail a repair round repeats.
+const repairPlanLimit = 1500
+
+// withRepairPlan adds the end of the cut-off reasoning to a repair prompt, so
+// the model knows which step it was about to take. Cut markers in it are
+// defused, or Venice would cut the repair round off at them too.
+func withRepairPlan(prompt, reasoning string) string {
+	plan := strings.TrimSpace(reasoning)
+	if plan == "" {
+		return prompt
+	}
+	if runes := []rune(plan); len(runes) > repairPlanLimit {
+		plan = "…" + string(runes[len(runes)-repairPlanLimit:])
+	}
+	for _, marker := range veniceCutMarkers {
+		plan = strings.ReplaceAll(plan, marker, strings.Trim(marker, "<>="))
+	}
+	return prompt + "\n\nYour reasoning before the cut ended with:\n" + plan
+}
 
 // toolsEnabled reports whether the model may call tools in this reply. With
 // tool_choice "none" the tools are only listed, and a call would be lost.
@@ -470,7 +501,7 @@ When you need a tool, respond with exactly one JSON object and no markdown, no p
 {"tool_calls":[{"name":"tool_name","arguments":{}}]}
 The "name" must exactly match one available tool name. The "arguments" value must be a JSON object matching that tool schema, written as an object and never as a string.
 To call several tools at once, list them all in that single "tool_calls" array.
-Never use <tool_call> tags or any other tool-call syntax; such calls are lost.%s
+Never use XML-style tool tags or any other tool-call syntax, and do not write such tags in your reasoning either; such calls are lost.%s
 After tool results are provided in later messages, answer normally or request another tool with the same JSON format.
 
 Available tools:
@@ -569,7 +600,7 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 		// The second round names the announced step; in long chats a model
 		// often needs that nudge before it writes the call.
 		for _, prompt := range []string{toolRepairPrompt, toolRepairFollowUpPrompt} {
-			if again, ok := ask(ctx, content, prompt); ok {
+			if again, ok := ask(ctx, content, withRepairPlan(prompt, reasoning)); ok {
 				if _, parsed := toolCallsFor(req, again); parsed {
 					return again, nil
 				}
@@ -763,6 +794,15 @@ func openAICompletion(content, reasoning, upstreamID, model string, req openAIRe
 	return raw
 }
 
+// sseData frames a stream chunk as an SSE data line. The host's translator to
+// Claude's format (openai/claude, ConvertOpenAIResponseToClaude) drops every
+// chunk without the "data:" prefix, so Claude Code got a stream of nothing but
+// message_delta and message_stop and fell back to a request without streaming.
+// The other translators strip the prefix when it is there.
+func sseData(raw []byte) []byte {
+	return append([]byte("data: "), raw...)
+}
+
 func openAIStreamChunks(ctx context.Context, in <-chan pluginapi.HTTPStreamChunk, model string, req openAIRequest) <-chan pluginapi.ExecutorStreamChunk {
 	return openAIStreamChunksWithMonitor(ctx, in, model, req, nil, nil)
 }
@@ -781,7 +821,7 @@ func openAIStreamChunksWithMonitor(ctx context.Context, in <-chan pluginapi.HTTP
 		emit := func(payload map[string]any) bool {
 			raw, _ := json.Marshal(payload)
 			select {
-			case out <- pluginapi.ExecutorStreamChunk{Payload: raw}:
+			case out <- pluginapi.ExecutorStreamChunk{Payload: sseData(raw)}:
 				return true
 			case <-ctx.Done():
 				return false

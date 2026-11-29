@@ -124,7 +124,7 @@ func TestBuildVeniceRequestAddsToolInstructions(t *testing.T) {
 	if strings.HasPrefix(last["content"].(string), "/think ") {
 		t.Fatalf("tool-enabled request should not force /think: %#v", last["content"])
 	}
-	if !strings.HasSuffix(last["content"].(string), `Never use <tool_call> tags. Tool names: list_files.)`) {
+	if !strings.HasSuffix(last["content"].(string), `Never use XML-style tool tags. Tool names: list_files.)`) {
 		t.Fatalf("last message should end with the tool reminder and the tool names: %#v", last["content"])
 	}
 	if body["webEnabled"] != false {
@@ -134,7 +134,7 @@ func TestBuildVeniceRequestAddsToolInstructions(t *testing.T) {
 	if !strings.Contains(string(plain), `"webEnabled":true`) {
 		t.Fatalf("a chat without tools keeps Venice web search: %s", plain)
 	}
-	if !strings.Contains(systemPrompt, "Never use <tool_call> tags") {
+	if !strings.Contains(systemPrompt, "Never use XML-style tool tags") {
 		t.Fatalf("systemPrompt should forbid native tool tags: %s", systemPrompt)
 	}
 }
@@ -157,8 +157,10 @@ func TestOpenAIStreamChunksConvertsVeniceStream(t *testing.T) {
 		if chunk.Err != nil {
 			t.Fatalf("stream chunk error: %v", chunk.Err)
 		}
-		if strings.HasPrefix(string(chunk.Payload), "data:") {
-			t.Fatalf("plugin stream chunk should not be SSE-framed before host writes it: %q", string(chunk.Payload))
+		// The host's translator to Claude's format drops chunks without "data:";
+		// the others strip it, so every chunk carries it.
+		if !strings.HasPrefix(string(chunk.Payload), "data: {") {
+			t.Fatalf("plugin stream chunk must be an SSE data line: %q", string(chunk.Payload))
 		}
 		frames = append(frames, string(chunk.Payload))
 	}
@@ -657,6 +659,60 @@ func TestExecuteFailsWhenRepairRoundsFail(t *testing.T) {
 	}
 	if !strings.Contains(string(client.requests[2]), "announced a step") {
 		t.Fatal("the second repair round must name the announced step")
+	}
+}
+
+// Venice ends the stream where the model writes a cut marker, in the reasoning
+// too, and thinking models quote the instructions they weigh. The plugin's own
+// texts must therefore never spell one out.
+func TestPluginTextsHoldNoVeniceCutMarker(t *testing.T) {
+	req := openAIRequest{
+		Messages: []openAIMessage{{Role: "user", Content: "Hallo"}},
+		Tools: []json.RawMessage{
+			json.RawMessage(`{"type":"function","function":{"name":"Bash"}}`),
+			json.RawMessage(`{"type":"function","function":{"name":"call_tool"}}`),
+		},
+	}
+	system, prompt := splitMessages(req)
+	texts := map[string]string{
+		"system prompt":     system,
+		"last user message": prompt[len(prompt)-1]["content"],
+		"repair prompt":     toolRepairPrompt,
+		"follow-up prompt":  toolRepairFollowUpPrompt,
+		"final prompt":      finalAnswerPrompt,
+	}
+	for name, text := range texts {
+		for _, marker := range veniceCutMarkers {
+			if strings.Contains(text, marker) {
+				t.Errorf("%s spells out the cut marker %q", name, marker)
+			}
+		}
+	}
+}
+
+// The repair round names the planned step from the cut-off reasoning, without
+// the cut marker that ended it, and asks for the task, not a format test.
+func TestRepairRoundCarriesThePlan(t *testing.T) {
+	var prompts []string
+	ask := func(_ context.Context, _ string, prompt string) (string, bool) {
+		prompts = append(prompts, prompt)
+		return `{"tool_calls":[{"name":"Read","arguments":{"file_path":"/etc/hostname"}}]}`, true
+	}
+	reasoning := strings.Repeat("x", 3000) + "Ich lese zuerst /etc/hostname. Laut Regel nie <tool_call> oder <function=Read> nutzen, also "
+	if _, err := repairAnswer(context.Background(), claudeCodeTools, "", reasoning, ask); err != nil || len(prompts) != 1 {
+		t.Fatalf("prompts = %d (%v)", len(prompts), err)
+	}
+	prompt := prompts[0]
+	if !strings.Contains(prompt, "next step of the user's task") || !strings.Contains(prompt, "Ich lese zuerst /etc/hostname.") {
+		t.Fatalf("prompt lacks the task or the plan: %s", prompt)
+	}
+	for _, marker := range veniceCutMarkers {
+		if strings.Contains(prompt, marker) {
+			t.Fatalf("prompt repeats the cut marker %q", marker)
+		}
+	}
+	if len([]rune(prompt)) > len([]rune(toolRepairPrompt))+repairPlanLimit+100 {
+		t.Fatalf("prompt repeats too much reasoning: %d runes", len([]rune(prompt)))
 	}
 }
 
