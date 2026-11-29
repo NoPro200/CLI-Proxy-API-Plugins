@@ -595,12 +595,104 @@ func TestParseToolCallsJoinsSeveralObjects(t *testing.T) {
 	}
 }
 
+// shellTools offers Bash and PowerShell with the same arguments, as Claude Code
+// does on Windows, and Read.
+func shellTools(history ...openAIMessage) openAIRequest {
+	shell := `{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"number"}},"required":["command"]}`
+	return openAIRequest{
+		Messages: append([]openAIMessage{{Role: "user", Content: "Prüf den Player."}}, history...),
+		Tools: []json.RawMessage{
+			json.RawMessage(`{"type":"function","function":{"name":"Bash","parameters":` + shell + `}}`),
+			json.RawMessage(`{"type":"function","function":{"name":"PowerShell","parameters":` + shell + `}}`),
+			json.RawMessage(`{"type":"function","function":{"name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}}`),
+		},
+	}
+}
+
+// DeepSeek, after a compacted chat, wrote calls without a name and without the
+// closing brackets, in both of these forms; all three repair rounds failed.
+func TestNamelessUnclosedCallsAreRead(t *testing.T) {
+	usedBash := openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "c1", Type: "function", Function: openAIFunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}}}}
+	req := shellTools(usedBash, openAIMessage{Role: "tool", ToolCallID: "c1", Content: "player.js"})
+	const command = `{"command":"cd web/js && sed -n '30,45p' player.js","description":"Verify thumbbar call site"}`
+	for name, content := range map[string]string{
+		"object, no name":  "Die Verdrahtung ist komplett.\n\nIch schaue mir jetzt den Player-Code an.\n\n" + `{"tool_calls":{"arguments":` + command + `}`,
+		"list, no closers": `{"tool_calls":[{"arguments":` + command + `}`,
+	} {
+		calls, ok := toolCallsFor(req, content)
+		var args map[string]string
+		if !ok || len(calls) != 1 || calls[0].Function.Name != "Bash" || json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil ||
+			args["command"] != "cd web/js && sed -n '30,45p' player.js" || args["description"] != "Verify thumbbar call site" {
+			t.Errorf("%s: calls = %#v, ok = %v", name, calls, ok)
+		}
+	}
+	// One schema fits: no history needed.
+	if calls, ok := toolCallsFor(req, `{"tool_calls":[{"arguments":{"file_path":"/a"}}]}`); !ok || calls[0].Function.Name != "Read" {
+		t.Errorf("Read = %#v, ok = %v", calls, ok)
+	}
+	// Bash and PowerShell both fit and neither was called: no guess, a repair round.
+	fresh := shellTools()
+	if _, ok := toolCallsFor(fresh, `{"tool_calls":[{"arguments":{"command":"ls"}}]}`); ok || !needsToolRepair(fresh, `{"tool_calls":[{"arguments":{"command":"ls"}}]}`) {
+		t.Error("an ambiguous nameless call must go to the repair round")
+	}
+	// Arguments no schema takes are no call.
+	if _, ok := toolCallsFor(req, `{"tool_calls":[{"arguments":{"url":"x"}}]}`); ok {
+		t.Error("arguments that fit no tool must not become a call")
+	}
+}
+
+// After /compact, Claude Code's summary comes first and ends with "pick up the
+// last task"; the user's new request then lies behind a long tool loop.
+func TestCurrentRequestNoteAnchorsTheLatestRequest(t *testing.T) {
+	summary := openAIMessage{Role: "user", Content: compactionSummaryStart + " that ran out of context.\n7. Pending Tasks: Spotify einbauen\nPick up the last task as if the break never happened."}
+	request := openAIMessage{Role: "user", Content: []any{
+		map[string]any{"type": "text", "text": "<system-reminder>\nskills used earlier\n</system-reminder>"},
+		map[string]any{"type": "text", "text": "fix das 2: die Warteschlange ist der Verlauf. Kein <tool_call> bitte."},
+	}}
+	call := openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "c1", Type: "function", Function: openAIFunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}}}}
+	result := openAIMessage{Role: "tool", ToolCallID: "c1", Content: "queue.rs"}
+	req := shellTools()
+	req.Messages = []openAIMessage{summary, {Role: "assistant", Content: "Alle drei Funktionen sind fertig."}, request, call, result}
+
+	_, prompt := splitMessages(req)
+	last := prompt[len(prompt)-1]["content"]
+	note := strings.Index(last, "(Current request:")
+	if note < 0 || note > strings.Index(last, "(Tool reminder:") {
+		t.Fatalf("last message lacks the anchor before the tool reminder:\n%s", last)
+	}
+	for _, want := range []string{"fix das 2: die Warteschlange ist der Verlauf.", "do not override this request"} {
+		if !strings.Contains(last[note:], want) {
+			t.Errorf("anchor lacks %q:\n%s", want, last[note:])
+		}
+	}
+	for _, unwanted := range []string{"skills used earlier", "Pending Tasks", "<tool_call>"} {
+		if strings.Contains(last[note:], unwanted) {
+			t.Errorf("anchor repeats %q:\n%s", unwanted, last[note:])
+		}
+	}
+
+	// A tool loop without a summary gets the anchor without the summary note.
+	req.Messages = []openAIMessage{request, call, result}
+	if note := currentRequestNote(req); !strings.Contains(note, "fix das 2") || strings.Contains(note, "summary") {
+		t.Errorf("tool-loop anchor = %q", note)
+	}
+	// A request that is the last message needs no anchor, nor does a chat without tools.
+	req.Messages = []openAIMessage{request}
+	if note := currentRequestNote(req); note != "" {
+		t.Errorf("anchor for the last message = %q", note)
+	}
+	if note := currentRequestNote(openAIRequest{Messages: []openAIMessage{summary, request, result}}); note != "" {
+		t.Errorf("anchor without tools = %q", note)
+	}
+}
+
 func TestHistoryToolCallsUseTheInstructedFormat(t *testing.T) {
 	got := formatAssistantToolCalls([]openAIToolCall{
 		{ID: "call_1", Type: "function", Function: openAIFunctionCall{Name: "WebSearch", Arguments: `{"query":"\"Nrich\" Kamenz"}`}},
 		{ID: "call_2", Type: "function", Function: openAIFunctionCall{Name: "TodoRead"}},
 	})
-	want := `{"tool_calls":[{"arguments":{"query":"\"Nrich\" Kamenz"},"name":"WebSearch"},{"arguments":{},"name":"TodoRead"}]}`
+	// The name leads, as in the instructions; behind long arguments models dropped it.
+	want := `{"tool_calls":[{"name":"WebSearch","arguments":{"query":"\"Nrich\" Kamenz"}},{"name":"TodoRead","arguments":{}}]}`
 	if got != want {
 		t.Fatalf("history = %s\nwant      %s", got, want)
 	}
