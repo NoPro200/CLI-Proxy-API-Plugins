@@ -892,6 +892,52 @@ func TestMessagesInARowReachVeniceAsOne(t *testing.T) {
 	}
 }
 
+// "weiter" names no task; the anchor points to the request it continues, or to
+// the summary's current work when compaction left no request behind.
+func TestContinuationPointsToTheEarlierRequest(t *testing.T) {
+	for text, want := range map[string]bool{
+		"weiter": true, "Mach weiter!": true, "ok": true, "ja bitte": true, "continue please": true,
+		"weiter mit dem Spotify-Provider": false, "Spotify": false, "": false,
+	} {
+		if got := isContinuation(text); got != want {
+			t.Errorf("isContinuation(%q) = %v, want %v", text, got, want)
+		}
+	}
+	summary := openAIMessage{Role: "user", Content: compactionSummaryStart + ".\n8. Current Work: thumbbar.rs"}
+	request := openAIMessage{Role: "user", Content: "Baue librespot als Audioquelle ein."}
+	call := openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "c1", Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: `{"file_path":"a.rs"}`}}}}
+	result := openAIMessage{Role: "tool", ToolCallID: "c1", Content: "a"}
+	weiter := openAIMessage{Role: "user", Content: []any{
+		map[string]any{"type": "text", "text": "<system-reminder>x</system-reminder>"},
+		map[string]any{"type": "text", "text": "weiter"},
+	}}
+
+	req := shellTools()
+	req.Messages = []openAIMessage{summary, request, call, result, weiter}
+	note := currentRequestNote(req)
+	for _, want := range []string{`wrote "weiter" to go on`, "Baue librespot als Audioquelle ein.", "made 1 tool call", "do not override this request"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("note lacks %q:\n%s", want, note)
+		}
+	}
+	// Without a summary, "weiter" as the last message still gets the pointer.
+	req.Messages = []openAIMessage{request, call, result, weiter}
+	if note := currentRequestNote(req); !strings.Contains(note, "Baue librespot") {
+		t.Errorf("note without summary = %q", note)
+	}
+	// Right after compaction there is no request to point to: the summary leads.
+	req.Messages = []openAIMessage{summary, {Role: "assistant", Content: "Fertig."}, weiter}
+	note = currentRequestNote(req)
+	if !strings.Contains(note, "summary describes as current") || strings.Contains(note, "do not override") {
+		t.Errorf("note after compaction = %q", note)
+	}
+	// A continuation that names its task is its own request.
+	req.Messages = []openAIMessage{summary, request, call, result, {Role: "user", Content: "weiter mit dem Spotify-Provider"}}
+	if note := currentRequestNote(req); !strings.Contains(note, "<<<\nweiter mit dem Spotify-Provider\n>>>") {
+		t.Errorf("named continuation = %q", note)
+	}
+}
+
 func TestHistoryToolCallsUseTheInstructedFormat(t *testing.T) {
 	got := formatAssistantToolCalls([]openAIToolCall{
 		{ID: "call_1", Type: "function", Function: openAIFunctionCall{Name: "WebSearch", Arguments: `{"query":"\"Nrich\" Kamenz"}`}},

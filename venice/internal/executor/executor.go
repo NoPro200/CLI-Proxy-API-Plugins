@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
@@ -701,6 +702,43 @@ func latestUserRequest(messages []openAIMessage) (int, string) {
 	return -1, ""
 }
 
+// summaryBefore reports a compaction summary among the messages before index.
+func summaryBefore(messages []openAIMessage, index int) bool {
+	for _, message := range messages[:index] {
+		if message.Role == "user" && strings.Contains(normalizeContent(message.Content), compactionSummaryStart) {
+			return true
+		}
+	}
+	return false
+}
+
+// continuationWords make up messages that only say to go on, such as "weiter",
+// "mach weiter", "ok" or "continue please".
+var continuationWords = map[string]bool{
+	"weiter": true, "weitermachen": true, "mach": true, "mache": true, "machen": true,
+	"fortfahren": true, "fahr": true, "fahre": true, "fort": true, "los": true,
+	"bitte": true, "ok": true, "okay": true, "ja": true, "jo": true, "gerne": true, "gern": true,
+	"und": true, "dann": true, "jetzt": true, "einfach": true,
+	"continue": true, "go": true, "on": true, "ahead": true, "please": true, "yes": true, "next": true,
+}
+
+// isContinuation spots a message that names no task, only to go on.
+func isContinuation(text string) bool {
+	if len(text) > 40 {
+		return false
+	}
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !unicode.IsLetter(r) })
+	if len(words) == 0 || len(words) > 4 {
+		return false
+	}
+	for _, word := range words {
+		if !continuationWords[word] {
+			return false
+		}
+	}
+	return true
+}
+
 // currentRequestNote repeats the user's latest request at the end of the prompt
 // when it lies back behind a tool loop or a compaction summary. Thinking models
 // in long Claude Code chats otherwise lose it under tool results and pick up
@@ -713,14 +751,28 @@ func currentRequestNote(req openAIRequest) string {
 	if index < 0 {
 		return ""
 	}
-	summarized := false
-	for _, message := range req.Messages[:index] {
-		if message.Role == "user" && strings.Contains(normalizeContent(message.Content), compactionSummaryStart) {
-			summarized = true
-			break
+	// "weiter" names no task: the note points to the request it continues, or
+	// to the summary's current work when compaction left no request behind.
+	continuation := ""
+	if isContinuation(text) {
+		continuation = defuseCutMarkers(text)
+		earlier := index
+		for earlier >= 0 {
+			earlier, text = latestUserRequest(req.Messages[:earlier])
+			if earlier < 0 || !isContinuation(text) {
+				break
+			}
 		}
+		if earlier < 0 {
+			if !summaryBefore(req.Messages, index) {
+				return ""
+			}
+			return "(Current request: the user wrote \"" + continuation + "\" to go on: continue the work the conversation summary describes as current, from where it stopped. Do not repeat a call whose result you already have.)"
+		}
+		index = earlier
 	}
-	if index == len(req.Messages)-1 && !summarized {
+	summarized := summaryBefore(req.Messages, index)
+	if continuation == "" && index == len(req.Messages)-1 && !summarized {
 		return ""
 	}
 	if runes := []rune(text); len(runes) > currentRequestLimit {
@@ -734,6 +786,9 @@ func currentRequestNote(req openAIRequest) string {
 		calls += len(message.ToolCalls)
 	}
 	note := "(Current request: the user's latest own message, which you are working on:\n<<<\n" + defuseCutMarkers(text) + "\n>>>\n"
+	if continuation != "" {
+		note = "(Current request: the user wrote \"" + continuation + "\" to go on. Their last full request, which this continues, was:\n<<<\n" + defuseCutMarkers(text) + "\n>>>\n"
+	}
 	switch calls {
 	case 0:
 		note += "Work on it now."
