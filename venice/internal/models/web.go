@@ -17,6 +17,7 @@ var webIDs atomic.Pointer[webIndex]
 type webIndex struct {
 	ids       map[string]map[string]string // kind -> API model id -> web id
 	reasoning map[string]ReasoningMode     // web id of a text model -> its reasoning switches
+	limited   map[string]bool              // web id of a text model -> runs with a small context
 }
 
 // ReasoningMode is how the Venice web app runs reasoning for a text model.
@@ -36,6 +37,10 @@ type webModel struct {
 	SupportsReasonToggle      bool     `json:"supportsReasonToggle"`
 	ForceDisableReasoning     bool     `json:"forceDisableReasoning"`
 	ForwardEncryptedReasoning bool     `json:"forwardEncryptedReasoning"`
+	LargeContextChatEligible  bool     `json:"largeContextChatEligible"`
+	Capabilities              struct {
+		Private bool `json:"private"`
+	} `json:"capabilities"`
 }
 
 type webModelGroup struct {
@@ -71,6 +76,17 @@ func Reasoning(webID string) (ReasoningMode, bool) {
 	return mode, ok
 }
 
+// LimitedContext reports a text model that Venice runs with a small context in
+// its web chat: one it hosts privately that is not eligible for large-context
+// chat. Its web list entry still states a large maxContextLength, but probed,
+// deepseek-v4-1-flash-uncensored saw only the newest ~160,000 characters of a
+// chat, while deepseek-v4-1-flash and qwen-3-8-27b (eligible) and
+// deepseek-v4-pro (not private) saw 363,000.
+func LimitedContext(webID string) bool {
+	index := webIDs.Load()
+	return index != nil && index.limited[webID]
+}
+
 func refreshWebIDs(ctx context.Context, client pluginapi.HostHTTPClient, storageJSON []byte) {
 	storage, errParse := authpkg.ParseStorage(storageJSON)
 	if errParse != nil || storage == nil {
@@ -94,7 +110,7 @@ func indexWebModels(body []byte) *webIndex {
 	if json.Unmarshal(body, &catalog) != nil {
 		return nil
 	}
-	index := &webIndex{ids: make(map[string]map[string]string), reasoning: make(map[string]ReasoningMode)}
+	index := &webIndex{ids: make(map[string]map[string]string), reasoning: make(map[string]ReasoningMode), limited: make(map[string]bool)}
 	for kind, group := range map[string]webModelGroup{TextKind: catalog.Text, ImageKind: catalog.Image, EditKind: catalog.Inpaint} {
 		usable := make([]webModel, 0, len(group.Models))
 		for _, model := range group.Models {
@@ -122,6 +138,9 @@ func indexWebModels(body []byte) *webIndex {
 					Toggle:           model.SupportsReasonToggle,
 					ForceOff:         model.ForceDisableReasoning,
 					ForwardEncrypted: model.ForwardEncryptedReasoning,
+				}
+				if model.Capabilities.Private && !model.LargeContextChatEligible {
+					index.limited[model.ID] = true
 				}
 			}
 		}

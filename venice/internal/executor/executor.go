@@ -298,6 +298,9 @@ func buildVeniceRequest(req pluginapi.ExecutorRequest) (openAIRequest, []byte, s
 // buildVeniceBody turns an OpenAI chat request into a Venice web chat payload.
 func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) {
 	systemPrompt, prompt := splitMessages(openReq)
+	if models.LimitedContext(veniceModel) {
+		prompt = fitLimitedContext(systemPrompt, prompt, limitedContextBudget)
+	}
 	mode, known := models.Reasoning(veniceModel)
 	reasoning, prefix := reasoningFor(openReq, mode, known)
 	prompt = prefixLastUserMessage(prompt, prefix)
@@ -450,6 +453,109 @@ func cutTail(text string, limit int) (string, string) {
 		}
 	}
 	return strings.TrimRight(text[:cut], "\n"), strings.TrimLeft(text[cut:], "\n")
+}
+
+// limitedContextBudget is what a model with a limited context (see
+// models.LimitedContext) is sent in all. Venice keeps only the newest ~160,000
+// characters of such a chat and drops the oldest unseen: the user's task and
+// the compaction summary went first, and the model, no longer seeing what it
+// had read, read it again in a loop.
+const limitedContextBudget = 140000
+
+// toolResultHeader opens each tool result formatToolResultMessage writes.
+var toolResultHeader = regexp.MustCompile(`(?m)^Tool result[^\n]*:\n`)
+
+// fitLimitedContext brings a chat within budget itself, so the model keeps its
+// task and knows what it has done, instead of Venice cutting the oldest part.
+// The current turn stays whole. Older messages give way in this order: tool
+// results down to their heads, Claude Code's system reminders, long texts down
+// to their starts (the first message, the task or summary, keeps more), and
+// last the oldest messages after the first.
+func fitLimitedContext(system string, prompt []map[string]string, budget int) []map[string]string {
+	size := func() int {
+		n := len(system)
+		for _, message := range prompt {
+			n += len(message["content"])
+		}
+		return n
+	}
+	if size() <= budget || len(prompt) < 2 {
+		return prompt
+	}
+	// The current turn: the last message, with the parts spreadLongMessages cut.
+	keep := len(prompt) - 1
+	if keep >= 2 && prompt[keep-1]["content"] == turnPartSpacer {
+		keep -= 2
+	}
+	for i := 0; i < keep && size() > budget; i++ {
+		if prompt[i]["role"] == "user" {
+			prompt[i]["content"] = shortenToolResults(prompt[i]["content"])
+		}
+	}
+	for i := 0; i < keep && size() > budget; i++ {
+		prompt[i]["content"] = strings.TrimSpace(systemReminderBlock.ReplaceAllString(prompt[i]["content"], ""))
+	}
+	for i := 0; i < keep && size() > budget; i++ {
+		limit := 1500
+		if i == 0 {
+			limit = 12000
+		}
+		prompt[i]["content"] = shortenText(prompt[i]["content"], limit)
+	}
+	// Dropping a pair after the first message keeps the roles alternating.
+	dropped := 0
+	for keep >= 3 && size() > budget {
+		prompt = append(prompt[:1], prompt[3:]...)
+		keep -= 2
+		dropped += 2
+	}
+	if dropped > 0 {
+		prompt[0]["content"] += fmt.Sprintf("\n\n(%d earlier messages were left out here to fit this model's context.)", dropped)
+	}
+	return prompt
+}
+
+// shortenToolResults cuts each tool result in a message down to its head and
+// the start of its content, with a note how to get the rest.
+func shortenToolResults(content string) string {
+	heads := toolResultHeader.FindAllStringIndex(content, -1)
+	if len(heads) == 0 {
+		return content
+	}
+	var out strings.Builder
+	out.WriteString(content[:heads[0][0]])
+	for i, head := range heads {
+		end := len(content)
+		if i+1 < len(heads) {
+			end = heads[i+1][0]
+		}
+		out.WriteString(content[head[0]:head[1]])
+		body := content[head[1]:end]
+		if len(body) > 400 {
+			body = cutBytes(body, 200) + fmt.Sprintf("\n[… %d more characters left out to fit this model's context; call the tool again if you need them.]\n\n", len(body)-200)
+		}
+		out.WriteString(body)
+	}
+	return out.String()
+}
+
+// shortenText cuts a text down to its start within limit bytes, with a note.
+func shortenText(content string, limit int) string {
+	if len(content) <= limit {
+		return content
+	}
+	return cutBytes(content, limit) + fmt.Sprintf("\n[… %d more characters left out to fit this model's context.]", len(content)-limit)
+}
+
+// cutBytes returns at most n bytes of text, ending on a rune boundary.
+func cutBytes(text string, n int) string {
+	if len(text) <= n {
+		return text
+	}
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	return text[:n]
 }
 
 // promptTooLong spots Venice refusing a turn above its size limit.
@@ -2420,11 +2526,21 @@ func openAIUsage(promptTokens, completionTokens int) map[string]int {
 	}
 }
 
+// estimateRequestTokens estimates the whole prompt: messages, the calls in the
+// history and the tool definitions. Counting only message texts left out
+// Claude Code's ~47,000 characters of tools, so Claude Code saw a third of its
+// real context and compacted far too late.
 func estimateRequestTokens(req openAIRequest) int {
 	total := estimateTokens(req.Model)
 	for _, message := range req.Messages {
 		total += estimateTokens(message.Role)
 		total += estimateTokens(normalizeContent(message.Content))
+		for _, call := range message.ToolCalls {
+			total += estimateTokens(call.Function.Name + call.Function.Arguments)
+		}
+	}
+	for _, tool := range req.Tools {
+		total += estimateTokens(string(tool))
 	}
 	return total
 }

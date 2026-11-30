@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -885,6 +886,81 @@ func TestLongTurnsStayWithinVeniceLimit(t *testing.T) {
 	var status interface{ StatusCode() int }
 	if !errors.As(err, &status) || status.StatusCode() != 413 || len(client.turns) != maxTurnRetry+1 {
 		t.Fatalf("err = %v after %d turns, want the 413 after %d", err, len(client.turns), maxTurnRetry+1)
+	}
+}
+
+// A model with a limited context sees only the newest ~160,000 characters, and
+// Venice drops the oldest unseen: the task and summary first. The plugin fits
+// the chat itself: old tool results shrink to their heads, the task stays, the
+// current turn stays whole.
+func TestLimitedContextKeepsTaskAndCurrentTurn(t *testing.T) {
+	file := func(name string) string { return name + "\n" + strings.Repeat("fn line() { let x = 1; }\n", 800) }
+	messages := []openAIMessage{
+		{Role: "system", Content: strings.Repeat("Claude Code system prompt. ", 3700)},
+		{Role: "user", Content: compactionSummaryStart + ".\n8. Current Work: --ngram einbauen"},
+		{Role: "user", Content: []any{
+			map[string]any{"type": "text", "text": "<system-reminder>" + strings.Repeat("skills ", 3000) + "</system-reminder>"},
+			map[string]any{"type": "text", "text": "Baue --exclude-numbers ein."},
+		}},
+	}
+	for i := 1; i <= 8; i++ {
+		id := fmt.Sprintf("c%d", i)
+		messages = append(messages,
+			openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: id, Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: fmt.Sprintf(`{"file_path":"f%d.rs"}`, i)}}}},
+			openAIMessage{Role: "tool", ToolCallID: id, Content: file(fmt.Sprintf("FILE%d", i))},
+		)
+	}
+	req := shellTools()
+	req.Messages = messages
+	system, prompt := splitMessages(req)
+	before := len(system)
+	for _, message := range prompt {
+		before += len(message["content"])
+	}
+	if before <= limitedContextBudget {
+		t.Fatalf("test chat has %d bytes, want more than the budget", before)
+	}
+	lastBefore := prompt[len(prompt)-1]["content"]
+
+	prompt = fitLimitedContext(system, prompt, limitedContextBudget)
+	after := len(system)
+	joined := ""
+	for i, message := range prompt {
+		after += len(message["content"])
+		joined += message["content"] + "\n"
+		if i > 0 && prompt[i-1]["role"] == message["role"] {
+			t.Fatalf("messages %d and %d are both %s", i-1, i, message["role"])
+		}
+	}
+	if after > limitedContextBudget {
+		t.Fatalf("fitted chat has %d bytes, over the budget %d", after, limitedContextBudget)
+	}
+	if prompt[len(prompt)-1]["content"] != lastBefore {
+		t.Error("the current turn must stay whole")
+	}
+	for _, want := range []string{"Current Work: --ngram einbauen", "Baue --exclude-numbers ein.", `Read {"file_path":"f1.rs"}`, `Read {"file_path":"f7.rs"}`, "call the tool again", "FILE8\n"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("fitted chat lost %q", want)
+		}
+	}
+	if strings.Contains(joined, "skills skills") {
+		t.Error("old system reminders must give way")
+	}
+	// A chat within the budget stays as it is.
+	small := []map[string]string{{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "weiter"}}
+	if fitted := fitLimitedContext("sys", small, limitedContextBudget); len(fitted) != 3 || fitted[2]["content"] != "weiter" {
+		t.Errorf("small chat changed: %v", fitted)
+	}
+}
+
+// Claude Code compacts by the input tokens it is told; without the tool
+// definitions it saw a third of its real context.
+func TestUsageCountsToolsAndCalls(t *testing.T) {
+	bare := openAIRequest{Messages: []openAIMessage{{Role: "user", Content: "hi"}}}
+	withTools := bare
+	withTools.Tools = []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"Read","description":"` + strings.Repeat("x", 4000) + `"}}`)}
+	if diff := estimateRequestTokens(withTools) - estimateRequestTokens(bare); diff < 900 {
+		t.Fatalf("4,000 characters of tools added %d tokens, want about 1,000", diff)
 	}
 }
 

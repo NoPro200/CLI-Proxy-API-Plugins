@@ -83,3 +83,24 @@ func (c webCatalogClient) Do(_ context.Context, req pluginapi.HTTPRequest) (plug
 func (webCatalogClient) DoStream(context.Context, pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
 	return pluginapi.HTTPStreamResponse{}, nil
 }
+
+// Venice runs a private model that is not eligible for large-context chat with
+// a small context; probed, deepseek-v4-1-flash-uncensored saw only the newest
+// ~160,000 characters, the other three kinds the whole chat.
+func TestLimitedContextMarksPrivateModelsWithoutLargeContext(t *testing.T) {
+	t.Cleanup(func() { webIDs.Store(nil) })
+	if LimitedContext("deepseek-v4-1-flash-uncensored") {
+		t.Fatal("no model is limited before a web model list arrived")
+	}
+	index := indexWebModels([]byte(`{"text":{"models":[
+		{"id":"deepseek-v4-1-flash-uncensored","capabilities":{"private":true}},
+		{"id":"deepseek-v4-1-flash","capabilities":{"private":true},"largeContextChatEligible":true},
+		{"id":"deepseek-v4-pro","capabilities":{"private":false}},
+		{"id":"plain"}]}}`))
+	webIDs.Store(index)
+	for id, want := range map[string]bool{"deepseek-v4-1-flash-uncensored": true, "deepseek-v4-1-flash": false, "deepseek-v4-pro": false, "plain": false, "unknown": false} {
+		if got := LimitedContext(id); got != want {
+			t.Errorf("LimitedContext(%s) = %v, want %v", id, got, want)
+		}
+	}
+}
