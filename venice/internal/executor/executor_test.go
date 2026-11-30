@@ -721,6 +721,138 @@ func TestCurrentRequestNoteAnchorsTheLatestRequest(t *testing.T) {
 	}
 }
 
+// turnLimitClient answers like Venice: "userPromptTooLong" when the system
+// prompt plus the last message exceed limit, otherwise a Read call.
+type turnLimitClient struct {
+	limit int
+	turns []int
+}
+
+func (c *turnLimitClient) answer(body []byte) (int, []byte) {
+	var payload struct {
+		SystemPrompt string              `json:"systemPrompt"`
+		Prompt       []map[string]string `json:"prompt"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	turn := len(payload.SystemPrompt) + len(payload.Prompt[len(payload.Prompt)-1]["content"])
+	c.turns = append(c.turns, turn)
+	if turn > c.limit {
+		return 413, []byte(`{"error":"userPromptTooLong"}`)
+	}
+	return 200, []byte(`{"kind":"content","content":"{\"tool_calls\":[{\"name\":\"Read\",\"arguments\":{\"file_path\":\"d.rs\"}}]}"}` + "\n")
+}
+
+func (c *turnLimitClient) Do(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	status, body := c.answer(req.Body)
+	return pluginapi.HTTPResponse{StatusCode: status, Body: body}, nil
+}
+
+func (c *turnLimitClient) DoStream(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
+	status, body := c.answer(req.Body)
+	chunks := make(chan pluginapi.HTTPStreamChunk, 1)
+	chunks <- pluginapi.HTTPStreamChunk{Payload: body}
+	close(chunks)
+	return pluginapi.HTTPStreamResponse{StatusCode: status, Chunks: chunks}, nil
+}
+
+// longReadTurn is Claude Code after three parallel reads: a 100,000-character
+// system prompt and three file contents of 50,000 characters each.
+func longReadTurn() []byte {
+	file := func(name string) string {
+		return name + "-START\n" + strings.Repeat("fn line() { let x = 1; }\n", 2000) + name + "-END"
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"model": "m",
+		"messages": []any{
+			map[string]any{"role": "system", "content": strings.Repeat("Claude Code system prompt. ", 3700)},
+			map[string]any{"role": "user", "content": "Lies a.rs, b.rs und c.rs."},
+			map[string]any{"role": "assistant", "content": "", "tool_calls": []any{
+				map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "Read", "arguments": `{"file_path":"a.rs"}`}},
+				map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "Read", "arguments": `{"file_path":"b.rs"}`}},
+				map[string]any{"id": "c3", "type": "function", "function": map[string]any{"name": "Read", "arguments": `{"file_path":"c.rs"}`}},
+			}},
+			map[string]any{"role": "tool", "tool_call_id": "c1", "content": file("A")},
+			map[string]any{"role": "tool", "tool_call_id": "c2", "content": file("B")},
+			map[string]any{"role": "tool", "tool_call_id": "c3", "content": file("C")},
+		},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "Read", "parameters": map[string]any{
+			"type": "object", "properties": map[string]any{"file_path": map[string]any{"type": "string"}}}}}},
+	})
+	return raw
+}
+
+// Venice refuses a turn whose system prompt plus last message exceed its limit
+// ("userPromptTooLong"); joined parallel reads behind Claude Code's system prompt
+// did. Long messages are cut into alternating parts, each result says which
+// call it answers, and a refused turn goes again with smaller parts.
+func TestLongTurnsStayWithinVeniceLimit(t *testing.T) {
+	var req openAIRequest
+	if err := json.Unmarshal(longReadTurn(), &req); err != nil {
+		t.Fatal(err)
+	}
+	system, prompt := splitMessages(req)
+	last := prompt[len(prompt)-1]["content"]
+	if turn := len(system) + len(last); turn > veniceTurnBudget {
+		t.Fatalf("system %d + last %d = %d, over the budget %d", len(system), len(last), turn, veniceTurnBudget)
+	}
+	joined := ""
+	for i, message := range prompt {
+		if i > 0 && prompt[i-1]["role"] == message["role"] {
+			t.Fatalf("messages %d and %d are both %s; Venice would drop one", i-1, i, message["role"])
+		}
+		joined += message["content"] + "\n"
+	}
+	for _, want := range []string{`Read {"file_path":"a.rs"}`, `Read {"file_path":"c.rs"}`, "A-START", "A-END", "B-END", "C-START", "C-END"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("prompt lost %q", want)
+		}
+	}
+	if !strings.Contains(last, "(Tool reminder:") {
+		t.Error("the tool reminder must stay in the last part")
+	}
+
+	// A model with a lower limit refuses the turn; the retry fits.
+	for name, run := range map[string]func(*turnLimitClient) error{
+		"execute": func(client *turnLimitClient) error {
+			_, err := NewExecutor().Execute(context.Background(), pluginapi.ExecutorRequest{Model: "m", Payload: longReadTurn(), StorageJSON: []byte(freshStorage), HTTPClient: client})
+			return err
+		},
+		"stream": func(client *turnLimitClient) error {
+			resp, err := NewExecutor().ExecuteStream(context.Background(), pluginapi.ExecutorRequest{Model: "m", Payload: longReadTurn(), StorageJSON: []byte(freshStorage), HTTPClient: client})
+			if err != nil {
+				return err
+			}
+			for chunk := range resp.Chunks {
+				if chunk.Err != nil {
+					return chunk.Err
+				}
+			}
+			return nil
+		},
+	} {
+		// The first turn is close to the budget; a lower limit takes retries
+		// with a smaller last part, each one smaller than before.
+		client := &turnLimitClient{limit: 115000}
+		err := run(client)
+		if err != nil || len(client.turns) < 2 || client.turns[len(client.turns)-1] > client.limit {
+			t.Errorf("%s: turns = %v (%v), want refused turns and then one that fits", name, client.turns, err)
+		}
+		for i := 1; i < len(client.turns); i++ {
+			if client.turns[i] >= client.turns[i-1] {
+				t.Errorf("%s: retry %d sent %d bytes after %d; it must shrink", name, i, client.turns[i], client.turns[i-1])
+			}
+		}
+	}
+	// A limit below the system prompt cannot be met: the refusal reaches the
+	// client after the last retry instead of looping.
+	client := &turnLimitClient{limit: 50000}
+	_, err := NewExecutor().Execute(context.Background(), pluginapi.ExecutorRequest{Model: "m", Payload: longReadTurn(), StorageJSON: []byte(freshStorage), HTTPClient: client})
+	var status interface{ StatusCode() int }
+	if !errors.As(err, &status) || status.StatusCode() != 413 || len(client.turns) != maxTurnRetry+1 {
+		t.Fatalf("err = %v after %d turns, want the 413 after %d", err, len(client.turns), maxTurnRetry+1)
+	}
+}
+
 // Venice keeps only the last of several messages in a row from one role, so
 // parallel tool results, system reminders and the request behind them must
 // reach it as one message each turn.

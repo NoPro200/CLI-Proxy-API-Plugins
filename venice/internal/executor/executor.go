@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 	authpkg "github.com/trungking/cpa-plugin-venice/internal/auth"
@@ -36,6 +37,10 @@ type openAIRequest struct {
 	Tools             []json.RawMessage `json:"tools,omitempty"`
 	ToolChoice        any               `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool             `json:"parallel_tool_calls,omitempty"`
+
+	// turnRetry counts retries after "userPromptTooLong"; each halves the parts
+	// long messages are cut into.
+	turnRetry int
 }
 
 type openAIMessage struct {
@@ -120,17 +125,29 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 		Tier:        firstNonEmpty(metadataString(req.Metadata, "service_tier"), openReq.ServiceTier),
 		InputTokens: int64(estimateRequestTokens(openReq)),
 	})
-	resp, errDo := requireClient(req.HTTPClient).Do(ctx, pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     chatURL,
-		Headers: veniceHeaders(*storage, false),
-		Body:    veniceBody,
-	})
-	if errDo != nil {
-		span.Finish(monitor.Result{Success: false, Error: errDo.Error()})
-		return pluginapi.ExecutorResponse{}, errDo
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	var resp pluginapi.HTTPResponse
+	for {
+		var errDo error
+		resp, errDo = requireClient(req.HTTPClient).Do(ctx, pluginapi.HTTPRequest{
+			Method:  http.MethodPost,
+			URL:     chatURL,
+			Headers: veniceHeaders(*storage, false),
+			Body:    veniceBody,
+		})
+		if errDo != nil {
+			span.Finish(monitor.Result{Success: false, Error: errDo.Error()})
+			return pluginapi.ExecutorResponse{}, errDo
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			break
+		}
+		// Too long a turn goes again with the last message cut into smaller parts.
+		if promptTooLong(resp.Body) && smallerTurn(&openReq) {
+			if rebuilt, errRebuild := buildVeniceBody(openReq, model); errRebuild == nil {
+				veniceBody = rebuilt
+				continue
+			}
+		}
 		errStatus := chatFailure(ctx, req.HTTPClient, "venice chat failed", model, resp.StatusCode, resp.Body)
 		span.Finish(monitor.Result{Success: false, Error: errStatus.Error()})
 		return pluginapi.ExecutorResponse{}, errStatus
@@ -174,18 +191,31 @@ func (e *Executor) ExecuteStream(ctx context.Context, req pluginapi.ExecutorRequ
 		Tier:        firstNonEmpty(metadataString(req.Metadata, "service_tier"), openReq.ServiceTier),
 		InputTokens: int64(estimateRequestTokens(openReq)),
 	})
-	resp, errDo := requireClient(req.HTTPClient).DoStream(ctx, pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     chatURL,
-		Headers: veniceHeaders(*storage, true),
-		Body:    veniceBody,
-	})
-	if errDo != nil {
-		span.Finish(monitor.Result{Success: false, Error: errDo.Error()})
-		return pluginapi.ExecutorStreamResponse{}, errDo
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errStatus := chatFailure(ctx, req.HTTPClient, "venice chat stream failed", model, resp.StatusCode, readStreamErrorBody(ctx, resp.Chunks))
+	var resp pluginapi.HTTPStreamResponse
+	for {
+		var errDo error
+		resp, errDo = requireClient(req.HTTPClient).DoStream(ctx, pluginapi.HTTPRequest{
+			Method:  http.MethodPost,
+			URL:     chatURL,
+			Headers: veniceHeaders(*storage, true),
+			Body:    veniceBody,
+		})
+		if errDo != nil {
+			span.Finish(monitor.Result{Success: false, Error: errDo.Error()})
+			return pluginapi.ExecutorStreamResponse{}, errDo
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			break
+		}
+		errBody := readStreamErrorBody(ctx, resp.Chunks)
+		// Too long a turn goes again with the last message cut into smaller parts.
+		if promptTooLong(errBody) && smallerTurn(&openReq) {
+			if rebuilt, errRebuild := buildVeniceBody(openReq, model); errRebuild == nil {
+				veniceBody = rebuilt
+				continue
+			}
+		}
+		errStatus := chatFailure(ctx, req.HTTPClient, "venice chat stream failed", model, resp.StatusCode, errBody)
 		span.Finish(monitor.Result{Success: false, Error: errStatus.Error()})
 		return pluginapi.ExecutorStreamResponse{}, errStatus
 	}
@@ -305,6 +335,7 @@ func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) 
 func splitMessages(req openAIRequest) (string, []map[string]string) {
 	systemParts := make([]string, 0)
 	prompt := make([]map[string]string, 0, len(req.Messages))
+	calls := toolCallsByID(req.Messages)
 	for _, message := range req.Messages {
 		content := normalizeContent(message.Content)
 		if message.Role == "system" {
@@ -314,7 +345,7 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 			continue
 		}
 		if message.Role == "tool" {
-			content = formatToolResultMessage(message)
+			content = formatToolResultMessage(message, calls)
 		}
 		if len(message.ToolCalls) > 0 {
 			content = strings.TrimSpace(content + "\n\n" + formatAssistantToolCalls(message.ToolCalls))
@@ -337,16 +368,102 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 		}
 		prompt = append(prompt, map[string]string{"role": role, "content": content})
 	}
-	if toolsEnabled(req) && len(prompt) > 0 && prompt[len(prompt)-1]["role"] == "user" {
-		if note := currentRequestNote(req); note != "" {
-			prompt[len(prompt)-1]["content"] += "\n\n" + note
-		}
-		prompt[len(prompt)-1]["content"] += "\n\n" + toolReminderFor(req)
-	}
 	if instructions := toolInstructions(req); instructions != "" {
 		systemParts = append(systemParts, instructions)
 	}
-	return strings.Join(systemParts, "\n\n"), prompt
+	tail := ""
+	if toolsEnabled(req) && len(prompt) > 0 && prompt[len(prompt)-1]["role"] == "user" {
+		if note := currentRequestNote(req); note != "" {
+			tail += "\n\n" + note
+		}
+		tail += "\n\n" + toolReminderFor(req)
+	}
+	system := strings.Join(systemParts, "\n\n")
+	prompt = spreadLongMessages(prompt, turnPartLimit(req, system, tail))
+	if tail != "" {
+		prompt[len(prompt)-1]["content"] += tail
+	}
+	return system, prompt
+}
+
+// veniceTurnBudget caps the system prompt plus the last message. Venice refuses
+// a turn above its limit with "userPromptTooLong"; earlier messages do not
+// count toward it. Probed: deepseek-v4-1-flash-uncensored took 158,600
+// characters and refused 177,000, while 596,000 spread over earlier messages
+// went through (that model's context then silently loses the oldest part).
+// Claude Code's system prompt with its tools alone is about 100,000.
+const veniceTurnBudget = 150000
+
+// minTurnPart is the smallest part a long message is cut into at first; the
+// retries after "userPromptTooLong" halve the parts down to 1,000 bytes.
+const (
+	minTurnPart   = 8000
+	maxTurnRetry  = 3
+	turnPartFloor = 1000
+)
+
+// turnPartSpacer stands between the parts of a long message. Venice keeps only
+// the last of several messages in a row from one role, so parts alternate.
+const turnPartSpacer = "(Received; the message continues in the next part.)"
+
+func turnPartLimit(req openAIRequest, system, tail string) int {
+	limit := max(minTurnPart, veniceTurnBudget-len(system)-len(tail)-1000)
+	return max(turnPartFloor, limit>>req.turnRetry)
+}
+
+// spreadLongMessages moves all but the end of a long last user message into a
+// message before it, between which the assistant only acknowledges. Only the
+// last message counts toward Venice's turn limit, so its end is kept within
+// limit and the rest goes before it whole.
+func spreadLongMessages(prompt []map[string]string, limit int) []map[string]string {
+	last := len(prompt) - 1
+	if last < 0 || prompt[last]["role"] != "user" || len(prompt[last]["content"]) <= limit {
+		return prompt
+	}
+	head, tail := cutTail(prompt[last]["content"], limit)
+	if head == "" {
+		return prompt
+	}
+	return append(prompt[:last],
+		map[string]string{"role": "user", "content": head},
+		map[string]string{"role": "assistant", "content": turnPartSpacer},
+		map[string]string{"role": "user", "content": "(Continued from the previous part.)\n" + tail},
+	)
+}
+
+// cutTail splits text so the tail holds at most limit bytes, cut at a blank
+// line where one is near, else at a line break, else on a rune boundary.
+func cutTail(text string, limit int) (string, string) {
+	start := len(text) - limit
+	cut := -1
+	for _, sep := range []string{"\n\n", "\n"} {
+		if i := strings.Index(text[start:], sep); i >= 0 && i <= limit/2 {
+			cut = start + i
+			break
+		}
+	}
+	if cut < 0 {
+		cut = start
+		for cut < len(text) && !utf8.RuneStart(text[cut]) {
+			cut++
+		}
+	}
+	return strings.TrimRight(text[:cut], "\n"), strings.TrimLeft(text[cut:], "\n")
+}
+
+// promptTooLong spots Venice refusing a turn above its size limit.
+func promptTooLong(body []byte) bool {
+	return strings.Contains(string(body), "userPromptTooLong")
+}
+
+// smallerTurn halves the parts for a retry after "userPromptTooLong"; it
+// reports false after the last retry, when the refusal goes to the client.
+func smallerTurn(req *openAIRequest) bool {
+	if req.turnRetry >= maxTurnRetry {
+		return false
+	}
+	req.turnRetry++
+	return true
 }
 
 // reasoningFor decides like Venice's web app: reasoning is on unless the client
@@ -408,17 +525,42 @@ func normalizeContent(value any) string {
 	}
 }
 
-func formatToolResultMessage(message openAIMessage) string {
-	content := normalizeContent(message.Content)
-	name := strings.TrimSpace(message.Name)
-	if name != "" {
-		name = " (" + name + ")"
+// toolCallsByID indexes the calls in a chat by their ids.
+func toolCallsByID(messages []openAIMessage) map[string]openAIToolCall {
+	calls := make(map[string]openAIToolCall)
+	for _, message := range messages {
+		for _, call := range message.ToolCalls {
+			calls[call.ID] = call
+		}
 	}
+	return calls
+}
+
+// toolResultCallLimit bounds the call a tool result repeats in its header.
+const toolResultCallLimit = 300
+
+// formatToolResultMessage heads a tool result with the call it answers. The
+// history shows calls without their ids, so "Tool result for call_x (Read)"
+// left the model guessing which file it got; it read the same files again and
+// again until the chat outgrew Venice's limit.
+func formatToolResultMessage(message openAIMessage, calls map[string]openAIToolCall) string {
+	content := normalizeContent(message.Content)
 	id := strings.TrimSpace(message.ToolCallID)
 	if id == "" {
 		id = "unknown"
 	}
-	return fmt.Sprintf("Tool result for %s%s:\n%s", id, name, content)
+	label := strings.TrimSpace(message.Name)
+	if call, found := calls[id]; found {
+		args := strings.TrimSpace(call.Function.Arguments)
+		if runes := []rune(args); len(runes) > toolResultCallLimit {
+			args = string(runes[:toolResultCallLimit]) + "…"
+		}
+		label = strings.TrimSpace(call.Function.Name + " " + defuseCutMarkers(args))
+	}
+	if label == "" {
+		return fmt.Sprintf("Tool result (%s):\n%s", id, content)
+	}
+	return fmt.Sprintf("Tool result for %s (%s):\n%s", label, id, content)
 }
 
 // formatAssistantToolCalls writes earlier calls exactly in the format the model
