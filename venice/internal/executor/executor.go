@@ -1517,6 +1517,7 @@ func toolCallsFor(req openAIRequest, content string) ([]openAIToolCall, bool) {
 			}
 			calls[i].Function.Name = name
 		}
+		calls[i].Function.Arguments = unwrapNestedArguments(req, calls[i].Function.Name, calls[i].Function.Arguments)
 		calls[i].Function.Arguments = unpackSmuggledArguments(req, calls[i].Function.Name, calls[i].Function.Arguments)
 	}
 	offered := offeredToolNames(req)
@@ -1623,6 +1624,44 @@ func inferToolName(req openAIRequest, arguments string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// nestedArgumentKeys are the wrappers models put around a call's arguments.
+var nestedArgumentKeys = []string{"arguments", "input", "parameters", "args"}
+
+// unwrapNestedArguments takes a call's arguments out of a wrapper the model put
+// around them once more, as in Bash {"arguments":{"command":"go vet ./..."}}:
+// Claude Code then found no command and refused the call. The wrapper goes only
+// when it is all there is (beside the tool's own name) and the tool's schema
+// has no argument of that name.
+func unwrapNestedArguments(req openAIRequest, toolName, arguments string) string {
+	var args map[string]any
+	if json.Unmarshal([]byte(arguments), &args) != nil {
+		return arguments
+	}
+	var schema *toolSchema
+	for _, candidate := range offeredToolSchemas(req) {
+		if candidate.name == toolName {
+			schema = &candidate
+			break
+		}
+	}
+	for _, key := range nestedArgumentKeys {
+		inner, isMap := args[key].(map[string]any)
+		if !isMap || (schema != nil && schema.properties[key]) {
+			continue
+		}
+		rest := len(args) - 1
+		if name, hasName := args["name"].(string); hasName && strings.EqualFold(strings.TrimSpace(name), toolName) {
+			rest--
+		}
+		if rest != 0 {
+			continue
+		}
+		raw, _ := json.Marshal(inner)
+		return string(raw)
+	}
+	return arguments
 }
 
 // unpackSmuggledArguments takes back out the arguments a model wrote into the

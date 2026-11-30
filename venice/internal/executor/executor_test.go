@@ -641,6 +641,39 @@ func TestNamelessUnclosedCallsAreRead(t *testing.T) {
 	}
 }
 
+// deepseek-v4-1-flash-uncensored wrapped the arguments once more in a Claude
+// Code run; Claude Code found no command and refused three calls in a row.
+func TestNestedArgumentsAreUnwrapped(t *testing.T) {
+	req := shellTools()
+	for name, content := range map[string]string{
+		"arguments":      `{"tool_calls":[{"name":"Bash","arguments":{"arguments":{"command":"go vet ./...","description":"vet"}}}]}`,
+		"name and input": `{"tool_calls":[{"name":"Bash","arguments":{"name":"Bash","input":{"command":"go vet ./...","description":"vet"}}}]}`,
+		"parameters":     `{"tool_calls":[{"name":"Bash","arguments":{"parameters":{"command":"go vet ./...","description":"vet"}}}]}`,
+	} {
+		calls, ok := toolCallsFor(req, content)
+		if !ok || calls[0].Function.Arguments != `{"command":"go vet ./...","description":"vet"}` {
+			t.Errorf("%s: calls = %#v, ok = %v", name, calls, ok)
+		}
+	}
+	// A wrapper beside other arguments, or one the schema takes, stays.
+	for _, keep := range []string{
+		`{"tool_calls":[{"name":"Bash","arguments":{"command":"ls","input":{"x":1}}}]}`,
+		`{"tool_calls":[{"name":"Bash","arguments":{"name":"Other","arguments":{"command":"ls"}}}]}`,
+	} {
+		calls, _ := toolCallsFor(req, keep)
+		var want map[string]any
+		_ = json.Unmarshal([]byte(keep), &want)
+		wantArgs, _ := json.Marshal(want["tool_calls"].([]any)[0].(map[string]any)["arguments"])
+		if calls[0].Function.Arguments != string(wantArgs) {
+			t.Errorf("changed %s to %s", wantArgs, calls[0].Function.Arguments)
+		}
+	}
+	withArgumentsField := openAIRequest{Tools: []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"Run","parameters":{"type":"object","properties":{"arguments":{"type":"object"}}}}}`)}}
+	if calls, _ := toolCallsFor(withArgumentsField, `{"tool_calls":[{"name":"Run","arguments":{"arguments":{"a":1}}}]}`); calls[0].Function.Arguments != `{"arguments":{"a":1}}` {
+		t.Errorf("a schema field named arguments was unwrapped: %s", calls[0].Function.Arguments)
+	}
+}
+
 // The model wrote the description into the command, escaped as if the whole
 // arguments object were a string; Bash ran `... stream.rs", "description": ...}`.
 func TestSmuggledArgumentsAreUnpacked(t *testing.T) {
