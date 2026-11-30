@@ -642,6 +642,36 @@ func TestNamelessUnclosedCallsAreRead(t *testing.T) {
 	}
 }
 
+// Explaining a test, the model quoted the GLM text it had written; read as a
+// call, Claude Code ran Read /a.rs four times in a row. Quoted code with more
+// text after it is no call; a fenced call at the very end still is, and a real
+// call keeps the backticks in its arguments.
+func TestQuotedCodeIsNoCall(t *testing.T) {
+	req := shellTools()
+	for name, answer := range map[string]string{
+		"glm in a fence": "Fertig. Der Test übergibt den Text als Raw-String:\n```go\ntext := `<tool_call>Read<arg_key>file_path</arg_key><arg_value>/a.rs</arg_value></tool_call>`\n```\nund prüft genau einen Aufruf.",
+		"json inline":    "Das Format ist `{\"tool_calls\":[{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/a\"}}]}` und wird vom Plugin gelesen.",
+		"json in fence":  "Beispiel:\n```json\n{\"tool_calls\":[{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/a\"}}]}\n```\nSo sieht ein Aufruf aus.",
+	} {
+		if calls, ok := toolCallsFor(req, answer); ok {
+			t.Errorf("%s: read as calls %#v", name, calls)
+		}
+		if needsToolRepair(req, answer) {
+			t.Errorf("%s: a finished answer must not get a repair round", name)
+		}
+	}
+	// A call wrapped in a fence at the very end is a call.
+	if calls, ok := toolCallsFor(req, "Ich lese die Datei:\n```json\n{\"tool_calls\":[{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/a\"}}]}\n```"); !ok || calls[0].Function.Name != "Read" {
+		t.Errorf("fenced call at the end = %#v, ok = %v", calls, ok)
+	}
+	// Backticks inside a real call's arguments stay as written.
+	write := `{"tool_calls":[{"name":"Read","arguments":{"file_path":"/a"}},{"name":"Bash","arguments":{"command":"echo 'Nutze ` + "`go test`" + ` und ` + "`go vet`" + `'","description":"x"}}]}`
+	calls, ok := toolCallsFor(req, write)
+	if !ok || len(calls) != 2 || !strings.Contains(calls[1].Function.Arguments, "`go test` und `go vet`") {
+		t.Errorf("backticks in arguments = %#v, ok = %v", calls, ok)
+	}
+}
+
 // deepseek-v4-1-flash-uncensored wrapped the arguments once more in a Claude
 // Code run; Claude Code found no command and refused three calls in a row.
 func TestNestedArgumentsAreUnwrapped(t *testing.T) {

@@ -978,6 +978,7 @@ func needsToolRepair(req openAIRequest, content string) bool {
 // parseToolCalls could not read, typically GLM's JSON with a stray brace or its
 // native <tool_call> tag. Repairing it turns the visible JSON into a real call.
 func looksLikeToolCallAttempt(text string) bool {
+	text = strings.TrimSpace(maskQuotedCode(text))
 	if strings.Contains(text, "<tool_call") || dsmlTag.MatchString(text) || toolCallsObject.MatchString(text) {
 		return true
 	}
@@ -1943,6 +1944,87 @@ func parseToolCalls(text string) ([]openAIToolCall, bool) {
 	return parseBrokenArgumentsToolCalls(text)
 }
 
+var (
+	fencedCode = regexp.MustCompile("(?s)```.*?```")
+	inlineCode = regexp.MustCompile("`[^`\n]+`")
+)
+
+// quotedCodeSpans finds code the model quotes rather than calls: fenced blocks
+// and inline code with more text after them. Explaining a test, a model quoted
+// `<tool_call>Read<arg_key>file_path</arg_key>...` in its answer; read as a
+// call, Claude Code ran Read /a.rs, and the model explained and quoted it
+// again, four times. A call in a fence at the very end still counts, as weaker
+// models wrap their calls in ```json.
+func quotedCodeSpans(text string) [][]int {
+	if !strings.Contains(text, "`") {
+		return nil
+	}
+	var spans [][]int
+	for _, span := range fencedCode.FindAllStringIndex(text, -1) {
+		if strings.TrimSpace(text[span[1]:]) != "" {
+			spans = append(spans, span)
+		}
+	}
+	for _, span := range inlineCode.FindAllStringIndex(maskSpans(text, spans), -1) {
+		if strings.TrimSpace(text[span[1]:]) != "" {
+			spans = append(spans, span)
+		}
+	}
+	return spans
+}
+
+// quotedAt reports whether pos lies in code the text quotes.
+func quotedAt(text string, pos int) bool {
+	for _, span := range quotedCodeSpans(text) {
+		if pos >= span[0] && pos < span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// unquotedLocs drops the matches that start in quoted code.
+func unquotedLocs(text string, locs [][]int) [][]int {
+	spans := quotedCodeSpans(text)
+	if len(spans) == 0 {
+		return locs
+	}
+	out := locs[:0:0]
+	for _, loc := range locs {
+		quoted := false
+		for _, span := range spans {
+			quoted = quoted || (loc[0] >= span[0] && loc[0] < span[1])
+		}
+		if !quoted {
+			out = append(out, loc)
+		}
+	}
+	return out
+}
+
+// maskSpans blanks out the spans, keeping every position and line in place.
+func maskSpans(text string, spans [][]int) string {
+	if len(spans) == 0 {
+		return text
+	}
+	out := []byte(text)
+	for _, span := range spans {
+		for i := span[0]; i < span[1]; i++ {
+			if out[i] != '\n' {
+				out[i] = ' '
+			}
+		}
+	}
+	return string(out)
+}
+
+// maskQuotedCode blanks out quoted code, for heuristics that only look; a call
+// is always parsed from the text as written, so backticks inside its arguments
+// stay.
+func maskQuotedCode(text string) string {
+	return maskSpans(text, quotedCodeSpans(text))
+}
+
 // toolCallsObject finds the start of a {"tool_calls":...} object, also behind prose.
 var toolCallsObject = regexp.MustCompile(`\{\s*"(?:tool_calls|toolCalls)"\s*:`)
 
@@ -1950,7 +2032,7 @@ var toolCallsObject = regexp.MustCompile(`\{\s*"(?:tool_calls|toolCalls)"\s*:`)
 // {"tool_calls":...} object, as models write in long chats with a line of prose
 // before each call, and joins their calls. Otherwise only the first would run.
 func parseSeveralToolCallObjects(text string) ([]openAIToolCall, bool) {
-	locs := toolCallsObject.FindAllStringIndex(text, -1)
+	locs := unquotedLocs(text, toolCallsObject.FindAllStringIndex(text, -1))
 	if len(locs) < 2 {
 		return nil, false
 	}
@@ -1988,13 +2070,13 @@ var brokenArgumentsEntry = regexp.MustCompile(`"name"\s*:\s*"([^"]+)"\s*,\s*"arg
 // invalid JSON because the model wrote each arguments object as a string without
 // escaping its quotes, as in "arguments":"{"query":"x"}". Identical calls count once.
 func parseBrokenArgumentsToolCalls(text string) ([]openAIToolCall, bool) {
-	if !toolCallsObject.MatchString(text) {
+	if len(unquotedLocs(text, toolCallsObject.FindAllStringIndex(text, -1))) == 0 {
 		return nil, false
 	}
 	var calls []openAIToolCall
 	seen := make(map[string]bool)
 	// Each entry rescans the rest of the text, so a flood of them is not a call.
-	matches := brokenArgumentsEntry.FindAllStringSubmatchIndex(text, maxRescuedCalls+1)
+	matches := unquotedLocs(text, brokenArgumentsEntry.FindAllStringSubmatchIndex(text, maxRescuedCalls+1))
 	if len(matches) > maxRescuedCalls {
 		return nil, false
 	}
@@ -2031,7 +2113,7 @@ func parseBrokenCallToolCalls(text string) ([]openAIToolCall, bool) {
 	}
 	var calls []any
 	seen := make(map[string]bool)
-	for _, match := range callToolEntry.FindAllStringSubmatchIndex(text, -1) {
+	for _, match := range unquotedLocs(text, callToolEntry.FindAllStringSubmatchIndex(text, -1)) {
 		params, ok := decodeLeadingObject(text[match[1]:])
 		if !ok {
 			return nil, false
@@ -2204,12 +2286,13 @@ var (
 )
 
 func parseDSMLToolCalls(text string) ([]openAIToolCall, bool) {
-	invokes := dsmlInvoke.FindAllStringSubmatch(text, -1)
+	invokes := unquotedLocs(text, dsmlInvoke.FindAllStringSubmatchIndex(text, -1))
 	if len(invokes) == 0 {
 		return nil, false
 	}
 	calls := make([]openAIToolCall, 0, len(invokes))
-	for i, invoke := range invokes {
+	for i, loc := range invokes {
+		invoke := []string{text[loc[0]:loc[1]], text[loc[2]:loc[3]], text[loc[4]:loc[5]]}
 		args := make(map[string]any)
 		for _, param := range dsmlParameter.FindAllStringSubmatch(invoke[2], -1) {
 			args[param[1]] = param[3]
@@ -2236,12 +2319,13 @@ var (
 )
 
 func parseGLMToolCalls(text string) ([]openAIToolCall, bool) {
-	blocks := glmToolCall.FindAllStringSubmatch(text, -1)
+	blocks := unquotedLocs(text, glmToolCall.FindAllStringSubmatchIndex(text, -1))
 	if len(blocks) == 0 {
 		return nil, false
 	}
 	calls := make([]openAIToolCall, 0, len(blocks))
-	for i, block := range blocks {
+	for i, loc := range blocks {
+		block := []string{text[loc[0]:loc[1]], text[loc[2]:loc[3]], text[loc[4]:loc[5]]}
 		args := make(map[string]any)
 		for _, arg := range glmArgument.FindAllStringSubmatch(block[2], -1) {
 			args[arg[1]] = arg[2]
@@ -2268,25 +2352,36 @@ func toolJSONCandidates(text string) []string {
 		return nil
 	}
 	out := []string{text}
-	if fenced := extractFencedJSON(text); fenced != "" {
-		out = append(out, fenced)
+	// Quoted code is no call: each candidate must start outside it.
+	free := func(open string) bool {
+		start := strings.Index(text, open)
+		return start >= 0 && !quotedAt(text, start)
 	}
-	if obj := extractBalancedJSON(text, '{', '}'); obj != "" && obj != text {
-		out = append(out, obj)
+	if free("```") {
+		if fenced := extractFencedJSON(text); fenced != "" {
+			out = append(out, fenced)
+		}
+	}
+	if free("{") {
+		if obj := extractBalancedJSON(text, '{', '}'); obj != "" && obj != text {
+			out = append(out, obj)
+		}
 	}
 	// Prose before the call may hold braces of its own, so also start at the call.
 	// A call whose closing brackets the model left out gets them added.
-	if loc := toolCallsObject.FindStringIndex(text); loc != nil {
-		obj := extractBalancedJSON(text[loc[0]:], '{', '}')
+	if locs := unquotedLocs(text, toolCallsObject.FindAllStringIndex(text, -1)); len(locs) > 0 {
+		obj := extractBalancedJSON(text[locs[0][0]:], '{', '}')
 		if obj == "" {
-			obj = closeOpenJSON(text[loc[0]:])
+			obj = closeOpenJSON(text[locs[0][0]:])
 		}
 		if obj != "" && obj != text {
 			out = append(out, obj)
 		}
 	}
-	if arr := extractBalancedJSON(text, '[', ']'); arr != "" && arr != text {
-		out = append(out, arr)
+	if free("[") {
+		if arr := extractBalancedJSON(text, '[', ']'); arr != "" && arr != text {
+			out = append(out, arr)
+		}
 	}
 	return out
 }
