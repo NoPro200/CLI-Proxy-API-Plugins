@@ -660,12 +660,13 @@ func TestCurrentRequestNoteAnchorsTheLatestRequest(t *testing.T) {
 	if note < 0 || note > strings.Index(last, "(Tool reminder:") {
 		t.Fatalf("last message lacks the anchor before the tool reminder:\n%s", last)
 	}
-	for _, want := range []string{"fix das 2: die Warteschlange ist der Verlauf.", "do not override this request"} {
+	for _, want := range []string{"fix das 2: die Warteschlange ist der Verlauf.", "made 1 tool call", "do not repeat a call", "do not override this request"} {
 		if !strings.Contains(last[note:], want) {
 			t.Errorf("anchor lacks %q:\n%s", want, last[note:])
 		}
 	}
-	for _, unwanted := range []string{"skills used earlier", "Pending Tasks", "<tool_call>"} {
+	// "Background" wording made DeepSeek redo the calls it had made.
+	for _, unwanted := range []string{"skills used earlier", "Pending Tasks", "<tool_call>", "background"} {
 		if strings.Contains(last[note:], unwanted) {
 			t.Errorf("anchor repeats %q:\n%s", unwanted, last[note:])
 		}
@@ -805,6 +806,33 @@ func TestRepairRoundCarriesThePlan(t *testing.T) {
 	}
 	if len([]rune(prompt)) > len([]rune(toolRepairPrompt))+repairPlanLimit+100 {
 		t.Fatalf("prompt repeats too much reasoning: %d runes", len([]rune(prompt)))
+	}
+}
+
+// DeepSeek's first answer ran into a loop of "<tool_calls>" lines; asked for
+// the call, it answered in text and asked the user which variant to build.
+// That answer must reach the user instead of a 500 after the last round.
+func TestRepairRoundDeliversATextAnswer(t *testing.T) {
+	looped := "Ich bau's jetzt. Ich fange mit der Planung an.\n\n<tool_calls>\n<tool_calls>\n<tool_calls>"
+	question := "Den Teil mit der Entschlüsselung baue ich nicht. Ich kann dir stattdessen anbieten:\n1. das Web Playback SDK\n2. einen geteilten Account für Metadaten\n\nWelche Variante soll ich bauen?"
+	rounds := 0
+	ask := func(context.Context, string, string) (string, bool) {
+		rounds++
+		return question, true
+	}
+	content, err := repairAnswer(context.Background(), claudeCodeTools, looped, "", ask)
+	if err != nil || content != question || rounds != 1 {
+		t.Fatalf("content = %q, rounds = %d (%v), want the question after one round", content, rounds, err)
+	}
+	long := strings.Repeat("Die Warteschlange kommt aus dem Verlauf, weil der Server sie beim Start neu lädt. ", 5)
+	if content, err := repairAnswer(context.Background(), claudeCodeTools, looped, "", func(context.Context, string, string) (string, bool) { return long, true }); err != nil || content != long {
+		t.Fatalf("a long explanation must count as the answer: %q (%v)", content, err)
+	}
+	// A short announcement is still no answer; both rounds run, then the error.
+	rounds = 0
+	short := func(context.Context, string, string) (string, bool) { rounds++; return "Ich lese jetzt die Datei.", true }
+	if _, err := repairAnswer(context.Background(), claudeCodeTools, looped, "", short); err == nil || rounds != 2 {
+		t.Fatalf("a short announcement passed as the answer (rounds = %d, err = %v)", rounds, err)
 	}
 }
 

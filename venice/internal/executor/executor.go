@@ -575,7 +575,22 @@ func currentRequestNote(req openAIRequest) string {
 	if runes := []rune(text); len(runes) > currentRequestLimit {
 		text = string(runes[:currentRequestLimit]) + "…"
 	}
-	note := "(Current request: the user's latest own message, the one to work on now, was:\n<<<\n" + defuseCutMarkers(text) + "\n>>>\nRead earlier messages as background for it."
+	// The note counts the calls made since as progress. "The one to work on
+	// now ... read earlier messages as background" made DeepSeek start over and
+	// read again the files it had just read (2 of 3 probes; 0 of 3 like this).
+	calls := 0
+	for _, message := range req.Messages[index+1:] {
+		calls += len(message.ToolCalls)
+	}
+	note := "(Current request: the user's latest own message, which you are working on:\n<<<\n" + defuseCutMarkers(text) + "\n>>>\n"
+	switch calls {
+	case 0:
+		note += "Work on it now."
+	case 1:
+		note += "Since that message you made 1 tool call; its result above is your progress on it. Continue from there and do not repeat a call whose result you already have."
+	default:
+		note += fmt.Sprintf("Since that message you made %d tool calls; their results above are your progress on it. Continue from there and do not repeat a call whose result you already have.", calls)
+	}
 	if summarized {
 		note += " The conversation summary's pending tasks and its instruction to pick up the last task are older; they do not override this request."
 	}
@@ -704,7 +719,7 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 		// often needs that nudge before it writes the call.
 		for _, prompt := range []string{toolRepairPrompt, toolRepairFollowUpPrompt} {
 			if again, ok := ask(ctx, content, withRepairPlan(prompt, reasoning)); ok {
-				if _, parsed := toolCallsFor(req, again); parsed {
+				if _, parsed := toolCallsFor(req, again); parsed || answersInText(req, again) {
 					return again, nil
 				}
 			}
@@ -723,6 +738,24 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 		return "", errCutToolCall
 	}
 	return content, nil
+}
+
+// answerTextMinRunes is how long a repair round's text must be to count as an
+// answer when it asks the user nothing.
+const answerTextMinRunes = 300
+
+// answersInText spots a repair round that answers in text instead of calling a
+// tool: a question to the user or a longer reply. DeepSeek, asked for its lost
+// call, explained what it would not build and asked which variant to build;
+// throwing that away for a call that never came ended the turn in an error. A
+// short line such as "Ich lese jetzt die Datei." stays an announcement.
+func answersInText(req openAIRequest, text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" || needsToolRepair(req, text) {
+		return false
+	}
+	trimmed := strings.TrimRight(text, "*_ \n")
+	return strings.HasSuffix(trimmed, "?") || len([]rune(text)) >= answerTextMinRunes
 }
 
 // toolRepairFollowUpPrompt is the second repair round for a lost call.
