@@ -326,6 +326,15 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 		if role == "tool" {
 			role = "user"
 		}
+		// Venice keeps only the last of several messages in a row from one role:
+		// asked for three code words in three user messages, DeepSeek and Qwen
+		// saw only the third. Parallel tool results then lost all but one, and a
+		// system reminder after the user's request dropped the request. So
+		// messages in a row are sent as one.
+		if last := len(prompt) - 1; last >= 0 && prompt[last]["role"] == role {
+			prompt[last]["content"] += "\n\n" + content
+			continue
+		}
 		prompt = append(prompt, map[string]string{"role": role, "content": content})
 	}
 	if toolsEnabled(req) && len(prompt) > 0 && prompt[len(prompt)-1]["role"] == "user" {

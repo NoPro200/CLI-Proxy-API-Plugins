@@ -687,6 +687,45 @@ func TestCurrentRequestNoteAnchorsTheLatestRequest(t *testing.T) {
 	}
 }
 
+// Venice keeps only the last of several messages in a row from one role, so
+// parallel tool results, system reminders and the request behind them must
+// reach it as one message each turn.
+func TestMessagesInARowReachVeniceAsOne(t *testing.T) {
+	calls := openAIMessage{Role: "assistant", Content: "Ich lese drei Dateien.", ToolCalls: []openAIToolCall{
+		{ID: "c1", Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: `{"file_path":"thumbbar.rs"}`}},
+		{ID: "c2", Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: `{"file_path":"lib.rs"}`}},
+		{ID: "c3", Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: `{"file_path":"media.rs"}`}},
+	}}
+	req := shellTools(
+		openAIMessage{Role: "user", Content: "<system-reminder>skills</system-reminder>"},
+		calls,
+		openAIMessage{Role: "tool", ToolCallID: "c1", Name: "Read", Content: "THUMBBAR"},
+		openAIMessage{Role: "tool", ToolCallID: "c2", Name: "Read", Content: "LIBRS"},
+		openAIMessage{Role: "tool", ToolCallID: "c3", Name: "Read", Content: "MEDIARS"},
+		openAIMessage{Role: "user", Content: "<system-reminder>Environment update</system-reminder>"},
+	)
+	_, prompt := splitMessages(req)
+	roles := make([]string, len(prompt))
+	for i, message := range prompt {
+		roles[i] = message["role"]
+	}
+	if strings.Join(roles, ",") != "user,assistant,user" {
+		t.Fatalf("roles = %v, want user,assistant,user", roles)
+	}
+	if first := prompt[0]["content"]; !strings.Contains(first, "Prüf den Player.") || !strings.Contains(first, "skills") {
+		t.Errorf("the request and its reminder must share a message: %q", first)
+	}
+	last := prompt[2]["content"]
+	for _, want := range []string{"THUMBBAR", "LIBRS", "MEDIARS", "Environment update", "(Tool reminder:"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("last message lacks %q", want)
+		}
+	}
+	if strings.Index(last, "THUMBBAR") > strings.Index(last, "MEDIARS") {
+		t.Error("tool results must keep their order")
+	}
+}
+
 func TestHistoryToolCallsUseTheInstructedFormat(t *testing.T) {
 	got := formatAssistantToolCalls([]openAIToolCall{
 		{ID: "call_1", Type: "function", Function: openAIFunctionCall{Name: "WebSearch", Arguments: `{"query":"\"Nrich\" Kamenz"}`}},
