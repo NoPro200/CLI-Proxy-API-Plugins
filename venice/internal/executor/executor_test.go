@@ -649,6 +649,8 @@ func TestNestedArgumentsAreUnwrapped(t *testing.T) {
 		"arguments":      `{"tool_calls":[{"name":"Bash","arguments":{"arguments":{"command":"go vet ./...","description":"vet"}}}]}`,
 		"name and input": `{"tool_calls":[{"name":"Bash","arguments":{"name":"Bash","input":{"command":"go vet ./...","description":"vet"}}}]}`,
 		"parameters":     `{"tool_calls":[{"name":"Bash","arguments":{"parameters":{"command":"go vet ./...","description":"vet"}}}]}`,
+		// Seen in the second run: the wrapper held a JSON string with a stray brace.
+		"string wrapper": `{"tool_calls":[{"name":"Bash","arguments":{"arguments":"{\"command\": \"go vet ./...\", \"description\": \"vet\"}}"}}]}`,
 	} {
 		calls, ok := toolCallsFor(req, content)
 		if !ok || calls[0].Function.Arguments != `{"command":"go vet ./...","description":"vet"}` {

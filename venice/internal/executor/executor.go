@@ -1648,6 +1648,11 @@ func unwrapNestedArguments(req openAIRequest, toolName, arguments string) string
 	}
 	for _, key := range nestedArgumentKeys {
 		inner, isMap := args[key].(map[string]any)
+		// The wrapper may hold the arguments as a JSON string, even one with a
+		// stray brace behind it: {"arguments":"{\"command\":\"ls\"}}"}.
+		if text, isString := args[key].(string); isString {
+			inner, isMap = decodeLeadingObject(strings.TrimSpace(text))
+		}
 		if !isMap || (schema != nil && schema.properties[key]) {
 			continue
 		}
