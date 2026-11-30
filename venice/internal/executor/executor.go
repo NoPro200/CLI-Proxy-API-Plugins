@@ -493,13 +493,22 @@ func fitLimitedContext(system string, prompt []map[string]string, budget int) []
 	// latest result: needing a file and its test together, it read the two by
 	// turns, 110 times.
 	recent := max(0, keep-recentContextMessages)
-	for _, end := range []int{recent, keep} {
-		for i := 0; i < end && size() > budget; i++ {
-			prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], i == 0)
-		}
+	for i := 0; i < recent && size() > budget; i++ {
+		prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], i == 0)
 	}
-	// Dropping a pair after the first message keeps the roles alternating.
+	// Then the oldest messages after the first go, before the recent turns
+	// shrink: in a long chat even shortened, hundreds of old messages filled
+	// the budget. Dropping a pair keeps the roles alternating.
 	dropped := 0
+	for recent >= 3 && size() > budget {
+		prompt = append(prompt[:1], prompt[3:]...)
+		recent -= 2
+		keep -= 2
+		dropped += 2
+	}
+	for i := 0; i < keep && size() > budget; i++ {
+		prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], i == 0)
+	}
 	for keep >= 3 && size() > budget {
 		prompt = append(prompt[:1], prompt[3:]...)
 		keep -= 2

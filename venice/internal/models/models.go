@@ -97,6 +97,13 @@ func fetchCatalog(ctx context.Context, client pluginapi.HostHTTPClient) ([]plugi
 		info.Description = firstNonEmpty(model.Description, model.ModelSpec.Description, info.Description)
 		info.OutputTokenLimit = firstPositive(model.OutputTokenLimit, model.ModelSpec.MaxCompletionTokens, 65_536)
 		info.MaxCompletionTokens = info.OutputTokenLimit
+		// Clients compact by this window. Claude Code took the stated 1,000,000 of
+		// a limited model, never compacted, and sent 215,000 tokens a turn to a
+		// model that saw 40,000.
+		if webID, _ := WebID(TextKind, model.ID); LimitedContext(webID) {
+			info.ContextLength = limitedContextWindow
+			info.InputTokenLimit = limitedContextWindow
+		}
 		addModel(&out, seen, info)
 	}
 	// Image models serve CLIProxyAPI's /v1/images endpoints; without them the chat models still count.
@@ -139,6 +146,13 @@ func fallbackModels() []pluginapi.ModelInfo {
 	}
 	return out
 }
+
+// limitedContextWindow is the context window a limited model (see
+// LimitedContext) reports. Venice shows such a model ~40,000 tokens; Claude
+// Code compacts at about the window less 33,000, so 100,000 makes it compact
+// near where the chat outgrows what the model sees, after its own ~30,000
+// tokens of system prompt and tools.
+const limitedContextWindow = 100_000
 
 func modelInfo(id string, display string, context int64) pluginapi.ModelInfo {
 	return pluginapi.ModelInfo{

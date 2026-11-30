@@ -975,10 +975,19 @@ func TestLimitedContextKeepsTaskAndCurrentTurn(t *testing.T) {
 	if prompt[len(prompt)-1]["content"] != lastBefore {
 		t.Error("the current turn must stay whole")
 	}
-	for _, want := range []string{"Current Work: --ngram einbauen", "Baue --exclude-numbers ein.", `Read {"file_path":"f1.rs"}`, `Read {"file_path":"f7.rs"}`, "call the tool again", "FILE8\n"} {
+	for _, want := range []string{"Current Work: --ngram einbauen", "Baue --exclude-numbers ein.", `Read {"file_path":"f7.rs"}`, "FILE7\n", "FILE8\n"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("fitted chat lost %q", want)
 		}
+	}
+	// The current turn stays whole: FILE8 keeps all its lines. (The budget holds
+	// no second file of this size beside the system prompt.)
+	if lines := strings.Count(joined, "fn line()"); lines < 800 {
+		t.Errorf("results kept %d lines, want the current file whole", lines)
+	}
+	// Older results give way, as heads or with a note that they were left out.
+	if !strings.Contains(joined, "call the tool again") && !strings.Contains(joined, "were left out here") {
+		t.Error("older results must give way visibly")
 	}
 	if strings.Contains(joined, "skills skills") {
 		t.Error("old system reminders must give way")

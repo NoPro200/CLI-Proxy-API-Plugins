@@ -104,3 +104,40 @@ func TestLimitedContextMarksPrivateModelsWithoutLargeContext(t *testing.T) {
 		}
 	}
 }
+
+// limitedCatalogClient serves a web list with a limited and a full model, and
+// an API catalog that states 1,000,000 tokens for both.
+type limitedCatalogClient struct{}
+
+func (limitedCatalogClient) Do(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	if strings.HasPrefix(req.URL, "https://outerface.venice.ai/api/app/models") {
+		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"text":{"models":[
+			{"id":"deepseek-v4-1-flash-uncensored","active":true,"capabilities":{"private":true}},
+			{"id":"deepseek-v4-pro","active":true,"capabilities":{"private":false}}]}}`)}, nil
+	}
+	return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"data":[
+		{"id":"deepseek-v4-1-flash-uncensored","context_length":1000000},
+		{"id":"deepseek-v4-pro","context_length":1000000}]}`)}, nil
+}
+
+func (limitedCatalogClient) DoStream(context.Context, pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
+	return pluginapi.HTTPStreamResponse{}, nil
+}
+
+// Claude Code compacts by the window a model reports. It took the stated
+// 1,000,000 of a limited model and never compacted; such a model reports
+// limitedContextWindow, a full one keeps its window.
+func TestLimitedModelsReportTheirRealWindow(t *testing.T) {
+	t.Cleanup(func() { webIDs.Store(nil) })
+	storage := []byte(`{"type":"venice","cookie":"__client=x","authorization":"Bearer x","authorization_expires_at":"2099-01-01T00:00:00Z"}`)
+	resp, err := NewProvider().ModelsForAuth(context.Background(), pluginapi.AuthModelRequest{StorageJSON: storage, HTTPClient: limitedCatalogClient{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"deepseek-v4-1-flash-uncensored": limitedContextWindow, "deepseek-v4-pro": 1_000_000}
+	for _, model := range resp.Models {
+		if window, listed := want[model.ID]; listed && (model.ContextLength != window || model.InputTokenLimit != window) {
+			t.Errorf("%s: context %d, input limit %d; want %d", model.ID, model.ContextLength, model.InputTokenLimit, window)
+		}
+	}
+}
