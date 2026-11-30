@@ -487,20 +487,16 @@ func fitLimitedContext(system string, prompt []map[string]string, budget int) []
 	if keep >= 2 && prompt[keep-1]["content"] == turnPartSpacer {
 		keep -= 2
 	}
-	for i := 0; i < keep && size() > budget; i++ {
-		if prompt[i]["role"] == "user" {
-			prompt[i]["content"] = shortenToolResults(prompt[i]["content"])
+	// Messages give way oldest first, each one fully; the newest turns before
+	// the current one only when the older ones were not enough. Shortening every
+	// tool result first, the previous turn's too, left the model seeing only its
+	// latest result: needing a file and its test together, it read the two by
+	// turns, 110 times.
+	recent := max(0, keep-recentContextMessages)
+	for _, end := range []int{recent, keep} {
+		for i := 0; i < end && size() > budget; i++ {
+			prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], i == 0)
 		}
-	}
-	for i := 0; i < keep && size() > budget; i++ {
-		prompt[i]["content"] = strings.TrimSpace(systemReminderBlock.ReplaceAllString(prompt[i]["content"], ""))
-	}
-	for i := 0; i < keep && size() > budget; i++ {
-		limit := 1500
-		if i == 0 {
-			limit = 12000
-		}
-		prompt[i]["content"] = shortenText(prompt[i]["content"], limit)
 	}
 	// Dropping a pair after the first message keeps the roles alternating.
 	dropped := 0
@@ -513,6 +509,68 @@ func fitLimitedContext(system string, prompt []map[string]string, budget int) []
 		prompt[0]["content"] += fmt.Sprintf("\n\n(%d earlier messages were left out here to fit this model's context.)", dropped)
 	}
 	return prompt
+}
+
+// recentContextMessages are the newest messages before the current turn (three
+// turns of call and result) that fitLimitedContext shortens last.
+const recentContextMessages = 6
+
+// shrinkMessage shortens one older message: Claude Code's system reminders go,
+// tool results keep their heads, the arguments of earlier calls their starts
+// (as valid JSON, so the model does not learn broken calls from the history),
+// and other text its start. The first message, the task or summary, keeps more.
+func shrinkMessage(role, content string, first bool) string {
+	limit := 1500
+	if first {
+		limit = 12000
+	}
+	content = strings.TrimSpace(systemReminderBlock.ReplaceAllString(content, ""))
+	if role == "user" {
+		if toolResultHeader.MatchString(content) {
+			return shortenToolResults(content)
+		}
+		return shortenText(content, limit)
+	}
+	if loc := toolCallsObject.FindStringIndex(content); loc != nil {
+		prose := shortenText(strings.TrimSpace(content[:loc[0]]), limit)
+		return strings.TrimSpace(prose + "\n\n" + shortenCallArguments(content[loc[0]:]))
+	}
+	return shortenText(content, limit)
+}
+
+// shortenCallArguments cuts long strings in a {"tool_calls":...} object, such
+// as a file written with Write, down to their starts and keeps the JSON valid.
+func shortenCallArguments(text string) string {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	var value any
+	if decoder.Decode(&value) != nil {
+		return shortenText(text, 1500)
+	}
+	var shorten func(any) any
+	shorten = func(v any) any {
+		switch typed := v.(type) {
+		case string:
+			if len(typed) > 400 {
+				return cutBytes(typed, 200) + fmt.Sprintf("… [%d more characters left out to fit this model's context]", len(typed)-200)
+			}
+		case map[string]any:
+			for key, item := range typed {
+				typed[key] = shorten(item)
+			}
+		case []any:
+			for i, item := range typed {
+				typed[i] = shorten(item)
+			}
+		}
+		return v
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(shorten(value)) != nil {
+		return shortenText(text, 1500)
+	}
+	return strings.TrimSpace(out.String()) + shortenText(text[decoder.InputOffset():], 400)
 }
 
 // shortenToolResults cuts each tool result in a message down to its head and
@@ -646,6 +704,29 @@ func toolCallsByID(messages []openAIMessage) map[string]openAIToolCall {
 // toolResultCallLimit bounds the call a tool result repeats in its header.
 const toolResultCallLimit = 300
 
+// compactArguments shortens a call's long string arguments, such as the
+// content of a Write, for the header of its result: the header names the call,
+// it does not repeat the file.
+func compactArguments(arguments string) string {
+	arguments = strings.TrimSpace(arguments)
+	var args map[string]any
+	if json.Unmarshal([]byte(arguments), &args) != nil {
+		return arguments
+	}
+	for key, value := range args {
+		if text, isString := value.(string); isString && len([]rune(text)) > 80 {
+			args[key] = string([]rune(text)[:60]) + "…"
+		}
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(args) != nil {
+		return arguments
+	}
+	return strings.TrimSpace(out.String())
+}
+
 // formatToolResultMessage heads a tool result with the call it answers. The
 // history shows calls without their ids, so "Tool result for call_x (Read)"
 // left the model guessing which file it got; it read the same files again and
@@ -658,7 +739,7 @@ func formatToolResultMessage(message openAIMessage, calls map[string]openAIToolC
 	}
 	label := strings.TrimSpace(message.Name)
 	if call, found := calls[id]; found {
-		args := strings.TrimSpace(call.Function.Arguments)
+		args := compactArguments(call.Function.Arguments)
 		if runes := []rune(args); len(runes) > toolResultCallLimit {
 			args = string(runes[:toolResultCallLimit]) + "…"
 		}

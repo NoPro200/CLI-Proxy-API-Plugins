@@ -990,6 +990,64 @@ func TestLimitedContextKeepsTaskAndCurrentTurn(t *testing.T) {
 	}
 }
 
+// Round 12 of the Claude Code test: far over budget, every older tool result
+// shrank, the previous turn's too, and the model, needing a file and its test
+// together, read the two by turns 110 times. Older messages give way first,
+// with old Write contents cut inside valid JSON; the newest turns stay whole.
+func TestLimitedContextKeepsTheRecentTurns(t *testing.T) {
+	big := strings.Repeat("// generated line of a big earlier file\n", 600)
+	messages := []openAIMessage{
+		{Role: "system", Content: strings.Repeat("Claude Code system prompt. ", 3700)},
+		{Role: "user", Content: "Schreib Tests für errors.go."},
+	}
+	for i := 1; i <= 6; i++ {
+		id := fmt.Sprintf("w%d", i)
+		args, _ := json.Marshal(map[string]string{"file_path": fmt.Sprintf("old%d.go", i), "content": big})
+		messages = append(messages,
+			openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: id, Type: "function", Function: openAIFunctionCall{Name: "Write", Arguments: string(args)}}}},
+			openAIMessage{Role: "tool", ToolCallID: id, Content: "File written"},
+		)
+	}
+	read := func(id, file, body string) []openAIMessage {
+		return []openAIMessage{
+			{Role: "assistant", ToolCalls: []openAIToolCall{{ID: id, Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: `{"file_path":"` + file + `"}`}}}},
+			{Role: "tool", ToolCallID: id, Content: body},
+		}
+	}
+	messages = append(messages, read("r1", "errors.go", "ERRORS-START\n"+strings.Repeat("func x() {}\n", 300)+"ERRORS-END")...)
+	messages = append(messages, read("r2", "errors_table_test.go", "TESTS-START\n"+strings.Repeat("{name: \"x\"},\n", 300)+"TESTS-END")...)
+	req := shellTools()
+	req.Messages = messages
+	system, prompt := splitMessages(req)
+	prompt = fitLimitedContext(system, prompt, limitedContextBudget)
+
+	size := len(system)
+	joined := ""
+	for _, message := range prompt {
+		size += len(message["content"])
+		joined += message["content"] + "\n"
+		if message["role"] == "assistant" {
+			if loc := toolCallsObject.FindStringIndex(message["content"]); loc != nil {
+				if _, ok := parseToolCallsJSON(message["content"][loc[0]:]); !ok {
+					t.Errorf("a shortened call in the history is no valid call: %.200s", message["content"][loc[0]:])
+				}
+			}
+		}
+	}
+	if size > limitedContextBudget {
+		t.Fatalf("fitted chat has %d bytes, over the budget %d", size, limitedContextBudget)
+	}
+	for _, want := range []string{"ERRORS-START", "ERRORS-END", "TESTS-START", "TESTS-END", "Schreib Tests für errors.go.", `"file_path":"old1.go"`} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("fitted chat lost %q", want)
+		}
+	}
+	// The newest write lies in the protected recent turns; the older five give way.
+	if lines := strings.Count(joined, "generated line of a big earlier file"); lines > 600+5*10 {
+		t.Errorf("old Write contents kept %d lines; they must give way before the recent reads", lines)
+	}
+}
+
 // Claude Code compacts by the input tokens it is told; without the tool
 // definitions it saw a third of its real context.
 func TestUsageCountsToolsAndCalls(t *testing.T) {
