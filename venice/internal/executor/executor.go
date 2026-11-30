@@ -1313,14 +1313,14 @@ func toolCallsFor(req openAIRequest, content string) ([]openAIToolCall, bool) {
 		return nil, false
 	}
 	for i := range calls {
-		if calls[i].Function.Name != "" {
-			continue
+		if calls[i].Function.Name == "" {
+			name, found := inferToolName(req, calls[i].Function.Arguments)
+			if !found {
+				return nil, false
+			}
+			calls[i].Function.Name = name
 		}
-		name, found := inferToolName(req, calls[i].Function.Arguments)
-		if !found {
-			return nil, false
-		}
-		calls[i].Function.Name = name
+		calls[i].Function.Arguments = unpackSmuggledArguments(req, calls[i].Function.Name, calls[i].Function.Arguments)
 	}
 	offered := offeredToolNames(req)
 	if len(offered) == 0 {
@@ -1426,6 +1426,65 @@ func inferToolName(req openAIRequest, arguments string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// unpackSmuggledArguments takes back out the arguments a model wrote into the
+// end of a string argument, escaped as if the whole object were a string:
+// {"command":"cat a.rs\", \"description\": \"Read a\"}"}. The JSON is valid, so
+// Bash got `cat a.rs", "description": "Read a"}` and failed. A string value is
+// unpacked only when it reads as the rest of an object whose keys the tool's
+// schema all takes; anything else stays as written.
+func unpackSmuggledArguments(req openAIRequest, toolName, arguments string) string {
+	var args map[string]any
+	if json.Unmarshal([]byte(arguments), &args) != nil {
+		return arguments
+	}
+	var schema *toolSchema
+	for _, candidate := range offeredToolSchemas(req) {
+		if candidate.name == toolName {
+			schema = &candidate
+			break
+		}
+	}
+	if schema == nil {
+		return arguments
+	}
+	changed := false
+	for key, value := range args {
+		text, isString := value.(string)
+		if !isString || !strings.Contains(text, `"`) {
+			continue
+		}
+		keyJSON, _ := json.Marshal(key)
+		for _, tail := range []string{"", "}"} {
+			var unpacked map[string]any
+			if json.Unmarshal([]byte("{"+string(keyJSON)+`:"`+text+tail), &unpacked) != nil || len(unpacked) < 2 {
+				continue
+			}
+			fits := true
+			for extra, extraValue := range unpacked {
+				if !schema.properties[extra] {
+					fits = false
+				}
+				if existing, taken := args[extra]; taken && extra != key && fmt.Sprint(existing) != fmt.Sprint(extraValue) {
+					fits = false
+				}
+			}
+			if !fits {
+				continue
+			}
+			for extra, extraValue := range unpacked {
+				args[extra] = extraValue
+			}
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return arguments
+	}
+	raw, _ := json.Marshal(args)
+	return string(raw)
 }
 
 func offeredToolNames(req openAIRequest) []string {

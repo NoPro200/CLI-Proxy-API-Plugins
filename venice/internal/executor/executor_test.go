@@ -641,6 +641,40 @@ func TestNamelessUnclosedCallsAreRead(t *testing.T) {
 	}
 }
 
+// The model wrote the description into the command, escaped as if the whole
+// arguments object were a string; Bash ran `... stream.rs", "description": ...}`.
+func TestSmuggledArgumentsAreUnpacked(t *testing.T) {
+	req := shellTools()
+	smuggled := `{"tool_calls":[{"name":"Bash","arguments":{"command":"cd server && cat src/downloads.rs && echo '=== stream.rs ===' && cat src/stream.rs\", \"description\": \"Read downloads and stream\"}"}}]}`
+	calls, ok := toolCallsFor(req, smuggled)
+	var args map[string]string
+	if !ok || json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil {
+		t.Fatalf("calls = %#v, ok = %v", calls, ok)
+	}
+	if args["command"] != "cd server && cat src/downloads.rs && echo '=== stream.rs ===' && cat src/stream.rs" || args["description"] != "Read downloads and stream" {
+		t.Fatalf("arguments = %#v", args)
+	}
+	// Without the closing brace the rest is taken all the same.
+	calls, _ = toolCallsFor(req, `{"tool_calls":[{"name":"Bash","arguments":{"command":"ls\", \"description\": \"List\""}}]}`)
+	if !strings.Contains(calls[0].Function.Arguments, `"description":"List"`) {
+		t.Errorf("unclosed rest = %s", calls[0].Function.Arguments)
+	}
+	// Quotes that belong to the command stay, and so do keys the schema lacks.
+	for _, keep := range []string{
+		`{"tool_calls":[{"name":"Bash","arguments":{"command":"jq '{\"command\":\"x\", \"description\":\"y\"}' f.json"}}]}`,
+		`{"tool_calls":[{"name":"Bash","arguments":{"command":"echo \"a\", \"url\": \"b\""}}]}`,
+		`{"tool_calls":[{"name":"Bash","arguments":{"command":"grep \"x\" f"}}]}`,
+	} {
+		calls, ok := toolCallsFor(req, keep)
+		var want map[string]any
+		_ = json.Unmarshal([]byte(keep), &want)
+		wantArgs, _ := json.Marshal(want["tool_calls"].([]any)[0].(map[string]any)["arguments"])
+		if !ok || calls[0].Function.Arguments != string(wantArgs) {
+			t.Errorf("changed %s to %s", wantArgs, calls[0].Function.Arguments)
+		}
+	}
+}
+
 // After /compact, Claude Code's summary comes first and ends with "pick up the
 // last task"; the user's new request then lies behind a long tool loop.
 func TestCurrentRequestNoteAnchorsTheLatestRequest(t *testing.T) {
