@@ -658,6 +658,13 @@ func TestNestedArgumentsAreUnwrapped(t *testing.T) {
 			t.Errorf("%s: calls = %#v, ok = %v", name, calls, ok)
 		}
 	}
+	// Claude's own field names for the arguments: read as none, Bash {} failed.
+	for _, key := range []string{"input", "parameters"} {
+		content := `{"tool_calls":[{"name":"Bash","` + key + `":{"command":"go vet ./...","description":"vet"}}]}`
+		if calls, ok := toolCallsFor(req, content); !ok || calls[0].Function.Arguments != `{"command":"go vet ./...","description":"vet"}` {
+			t.Errorf("%s: calls = %#v, ok = %v", key, calls, ok)
+		}
+	}
 	// A wrapper beside other arguments, or one the schema takes, stays.
 	for _, keep := range []string{
 		`{"tool_calls":[{"name":"Bash","arguments":{"command":"ls","input":{"x":1}}}]}`,

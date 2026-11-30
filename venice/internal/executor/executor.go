@@ -2443,14 +2443,22 @@ func normalizeToolCall(value any, _ int) (openAIToolCall, bool) {
 	id := firstNonEmpty(stringFromAny(item["id"]), "call_"+randomID())
 	callType := firstNonEmpty(stringFromAny(item["type"]), "function")
 	name := firstNonEmpty(stringFromAny(item["name"]), stringFromAny(item["tool"]))
-	args := item["arguments"]
-	if args == nil {
-		args = item["args"]
+	// Models also write Claude's "input" or "parameters"; read as none, the
+	// call reached Claude Code as Bash {} and failed.
+	var args any
+	for _, key := range []string{"arguments", "args", "input", "parameters"} {
+		if item[key] != nil {
+			args = item[key]
+			break
+		}
 	}
 	if fn, ok := item["function"].(map[string]any); ok {
 		name = firstNonEmpty(stringFromAny(fn["name"]), name)
-		if fn["arguments"] != nil {
-			args = fn["arguments"]
+		for _, key := range []string{"arguments", "input", "parameters"} {
+			if fn[key] != nil {
+				args = fn[key]
+				break
+			}
 		}
 	}
 	name = strings.TrimSpace(name)
