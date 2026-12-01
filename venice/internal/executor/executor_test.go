@@ -9,14 +9,18 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	authpkg "github.com/trungking/cpa-plugin-venice/internal/auth"
 	"github.com/trungking/cpa-plugin-venice/internal/models"
 )
 
-// TestMain keeps the repair rounds' log lines out of the test output.
+// TestMain keeps the repair rounds' log lines out of the test output and lets
+// failing repair tries go on without waiting.
 func TestMain(m *testing.M) {
 	repairLog = io.Discard
+	repairBackoff = nil
 	os.Exit(m.Run())
 }
 
@@ -1901,5 +1905,198 @@ func TestEmptyAnswerIsAnError(t *testing.T) {
 	// Without tools an empty answer is not this plugin's to judge.
 	if _, err := streamOf(t, openAIRequest{}, nil, `{"kind":"content","reasoning_content":"Hmm."}`+"\n"); err != nil {
 		t.Fatalf("plain chat: %v", err)
+	}
+}
+
+// scriptedClient answers buffered and streamed requests from separate scripts
+// and counts both, so a test sees which way each try went out.
+type scriptedClient struct {
+	do, stream           []scriptedReply
+	doCalls, streamCalls int
+	streamAccepts        []string
+}
+
+type scriptedReply struct {
+	status int
+	body   string
+	err    error
+}
+
+func (c *scriptedClient) Do(context.Context, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	c.doCalls++
+	if len(c.do) == 0 {
+		return pluginapi.HTTPResponse{}, errors.New("no buffered reply left")
+	}
+	reply := c.do[0]
+	c.do = c.do[1:]
+	if reply.err != nil {
+		return pluginapi.HTTPResponse{}, reply.err
+	}
+	return pluginapi.HTTPResponse{StatusCode: reply.status, Body: []byte(reply.body)}, nil
+}
+
+func (c *scriptedClient) DoStream(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
+	c.streamCalls++
+	c.streamAccepts = append(c.streamAccepts, req.Headers.Get("Accept"))
+	if len(c.stream) == 0 {
+		return pluginapi.HTTPStreamResponse{}, errors.New("no stream reply left")
+	}
+	reply := c.stream[0]
+	c.stream = c.stream[1:]
+	if reply.err != nil {
+		return pluginapi.HTTPStreamResponse{}, reply.err
+	}
+	chunks := make(chan pluginapi.HTTPStreamChunk, 1)
+	chunks <- pluginapi.HTTPStreamChunk{Payload: []byte(reply.body)}
+	close(chunks)
+	return pluginapi.HTTPStreamResponse{StatusCode: reply.status, Chunks: chunks}, nil
+}
+
+// askLogged runs one repair request and returns its answer with the log lines
+// it wrote.
+func askLogged(t *testing.T, ctx context.Context, client pluginapi.HostHTTPClient, req openAIRequest) (string, bool, string) {
+	t.Helper()
+	var log strings.Builder
+	repairLog = &log
+	defer func() { repairLog = io.Discard }()
+	content, _, ok := askVenice(ctx, client, authpkg.Storage{}, "m", &req)
+	return content, ok, log.String()
+}
+
+func plainRepairRequest() openAIRequest {
+	return openAIRequest{ReasoningEffort: "none", Messages: []openAIMessage{{Role: "user", Content: "hi"}}}
+}
+
+func withRepairBackoff(t *testing.T, waits ...time.Duration) {
+	t.Helper()
+	saved := repairBackoff
+	repairBackoff = waits
+	t.Cleanup(func() { repairBackoff = saved })
+}
+
+// A refused repair try is logged with its status and body, and a status that
+// will not change is not asked again buffered; the stream try follows.
+func TestRepairTryLogsWhyVeniceRefused(t *testing.T) {
+	client := &scriptedClient{
+		do:     []scriptedReply{{status: 400, body: `{"error":"invalid model"}`}},
+		stream: []scriptedReply{{status: 400, body: `{"error":"invalid model"}`}},
+	}
+	_, ok, log := askLogged(t, context.Background(), client, plainRepairRequest())
+	if ok {
+		t.Fatal("want no answer")
+	}
+	if client.doCalls != 1 || client.streamCalls != 1 {
+		t.Fatalf("calls = %d buffered, %d stream; want one each", client.doCalls, client.streamCalls)
+	}
+	for _, want := range []string{"ask failed: try=1 status=400", "invalid model", "stream failed: status=400"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log = %q, want %q", log, want)
+		}
+	}
+}
+
+// A repair round starts with its own shrinks: the main turn may have used all
+// of them on a different last message.
+func TestRepairRoundGetsItsOwnShrinks(t *testing.T) {
+	client := &scriptedClient{do: []scriptedReply{
+		{status: 413, body: `{"error":"userPromptTooLong"}`},
+		{status: 200, body: `{"kind":"content","content":"Fertig."}`},
+	}}
+	req := plainRepairRequest()
+	req.turnRetry = maxTurnRetry
+	answer, ok := askAgain(context.Background(), client, authpkg.Storage{}, "m", req, "", "Weiter.")
+	if !ok || answer != "Fertig." || client.doCalls != 2 {
+		t.Fatalf("answer = %q (%t) after %d requests, want the smaller retry's answer", answer, ok, client.doCalls)
+	}
+
+	client = &scriptedClient{do: []scriptedReply{{status: 413, body: `{"error":"userPromptTooLong"}`}}}
+	_, ok, log := askLogged(t, context.Background(), client, req)
+	if ok || client.streamCalls != 0 || !strings.Contains(log, "no smaller parts left") {
+		t.Fatalf("ok = %t, stream calls = %d, log = %q; want a logged give-up and no stream", ok, client.streamCalls, log)
+	}
+}
+
+// A rate limit and a server error get another buffered try after the wait.
+func TestRepairTryWaitsOutTransientErrors(t *testing.T) {
+	withRepairBackoff(t, 0, 0)
+	client := &scriptedClient{do: []scriptedReply{
+		{status: 429, body: `{"error":"too many requests"}`},
+		{status: 503, body: "busy"},
+		{status: 200, body: `{"kind":"content","content":"Da."}`},
+	}}
+	content, ok, log := askLogged(t, context.Background(), client, plainRepairRequest())
+	if !ok || content != "Da." || client.doCalls != 3 || client.streamCalls != 0 {
+		t.Fatalf("content = %q (%t), calls = %d buffered, %d stream; want the third try's answer", content, ok, client.doCalls, client.streamCalls)
+	}
+	if !strings.Contains(log, "try=1 status=429") || !strings.Contains(log, "try=2 status=503") {
+		t.Errorf("log = %q, want both failures", log)
+	}
+}
+
+// A request the client gave up on is not asked again.
+func TestRepairTryStopsWithTheClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client := &scriptedClient{do: []scriptedReply{{err: context.Canceled}}}
+	_, ok, log := askLogged(t, ctx, client, plainRepairRequest())
+	if ok || client.doCalls != 1 || client.streamCalls != 0 || !strings.Contains(log, "ask stopped") {
+		t.Fatalf("ok = %t, calls = %d buffered, %d stream, log = %q; want a stop", ok, client.doCalls, client.streamCalls, log)
+	}
+
+	withRepairBackoff(t, time.Hour)
+	client = &scriptedClient{do: []scriptedReply{{status: 429, body: "slow down"}}}
+	_, ok, log = askLogged(t, ctx, client, plainRepairRequest())
+	if ok || client.doCalls != 1 || client.streamCalls != 0 || !strings.Contains(log, "ask stopped") {
+		t.Fatalf("ok = %t, calls = %d buffered, %d stream, log = %q; want a stop without waiting", ok, client.doCalls, client.streamCalls, log)
+	}
+}
+
+// When every buffered try breaks, the request goes out once more as a stream,
+// the way the main turn asks.
+func TestRepairTryFallsBackToAStream(t *testing.T) {
+	withRepairBackoff(t, 0, 0)
+	broken := errors.New("connection reset by peer")
+	client := &scriptedClient{
+		do:     []scriptedReply{{err: broken}, {err: broken}, {err: broken}},
+		stream: []scriptedReply{{status: 200, body: `{"kind":"content","content":"Per Stream."}`}},
+	}
+	content, ok, log := askLogged(t, context.Background(), client, plainRepairRequest())
+	if !ok || content != "Per Stream." {
+		t.Fatalf("content = %q (%t), want the stream's answer", content, ok)
+	}
+	if client.doCalls != 3 || client.streamCalls != 1 || client.streamAccepts[0] != "text/event-stream" {
+		t.Fatalf("calls = %d buffered, %d stream (accept %v); want three, then one stream", client.doCalls, client.streamCalls, client.streamAccepts)
+	}
+	if !strings.Contains(log, "connection reset by peer") || !strings.Contains(log, "stream answered") {
+		t.Errorf("log = %q, want the broken tries and the stream's answer", log)
+	}
+}
+
+// A reply holding only an error event is no answer, and its message reaches
+// the log.
+func TestRepairTryLogsErrorEvents(t *testing.T) {
+	limit := `{"kind":"error","error":"daily limit reached"}`
+	client := &scriptedClient{
+		do:     []scriptedReply{{status: 200, body: limit}},
+		stream: []scriptedReply{{status: 200, body: limit}},
+	}
+	_, ok, log := askLogged(t, context.Background(), client, plainRepairRequest())
+	if ok {
+		t.Fatal("want no answer")
+	}
+	if !strings.Contains(log, `error_event="daily limit reached"`) || !strings.Contains(log, "stream failed: error_event=") {
+		t.Errorf("log = %q, want the error event from both tries", log)
+	}
+}
+
+// A stream that breaks keeps what arrived and reports the break.
+func TestReadWholeStreamReportsABreak(t *testing.T) {
+	chunks := make(chan pluginapi.HTTPStreamChunk, 2)
+	chunks <- pluginapi.HTTPStreamChunk{Payload: []byte("teil")}
+	chunks <- pluginapi.HTTPStreamChunk{Err: io.ErrUnexpectedEOF}
+	close(chunks)
+	body, err := readWholeStream(context.Background(), chunks)
+	if string(body) != "teil" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("body = %q, err = %v; want the part and the break", body, err)
 	}
 }

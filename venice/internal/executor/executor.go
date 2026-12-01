@@ -1575,6 +1575,9 @@ func lastRun(text string, block *regexp.Regexp) string {
 // up and the client's turn ended after the announcement.
 func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req openAIRequest, partial, prompt string) (string, bool) {
 	retry := req
+	// The main turn's shrinks were for a different last message; a repair
+	// round gets its own tries at smaller parts.
+	retry.turnRetry = 0
 	retry.Messages = append([]openAIMessage(nil), req.Messages...)
 	if strings.TrimSpace(partial) != "" {
 		retry.Messages = append(retry.Messages, openAIMessage{Role: "assistant", Content: partial})
@@ -1593,8 +1596,8 @@ func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage auth
 		if body, errBody := buildVeniceBody(retry, model); errBody == nil && asked != nil && bytes.Equal(body, asked) {
 			continue
 		}
-		// retry keeps the smaller parts a turn refused as too long needed, so
-		// the next try does not hit the same limit.
+		// retry keeps the smaller parts a repair turn refused as too long
+		// needed, so the next effort does not hit the same limit.
 		content, reasoning, ok := askVenice(ctx, client, storage, model, &retry)
 		asked, _ = buildVeniceBody(retry, model)
 		answer := withReasoningCall(req, content, reasoning)
@@ -1619,13 +1622,50 @@ func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage auth
 	return best, answered
 }
 
+// repairBackoff holds the waits before askVenice asks again after a rate
+// limit, a server error, an error event or a broken connection; tests set it
+// to nil.
+var repairBackoff = []time.Duration{time.Second, 3 * time.Second}
+
+// transientStatus reports whether Venice may answer the same request on a
+// later try.
+func transientStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+}
+
+// waitBeforeRetry waits the backoff for the given try unless ctx ends first.
+// It reports false when no try is left or ctx ended.
+func waitBeforeRetry(ctx context.Context, try int) bool {
+	if try >= len(repairBackoff) || ctx.Err() != nil {
+		return false
+	}
+	wait := repairBackoff[try]
+	if wait <= 0 {
+		return true
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // askVenice sends one buffered request and retries a turn Venice refuses as
-// too long with smaller parts. It reports false when Venice sends no answer,
-// such as an error status or only an error event.
+// too long with smaller parts. A rate limit, a server error, an error event or
+// a broken connection gets a few more tries after a wait, and when those bring
+// nothing the request goes out once more as a stream, the way the main turn
+// asks. Every failure is logged with its reason, since the repair log showed
+// only "ok=false" and hid why Venice sent nothing. It reports false when
+// Venice sends no answer.
 func askVenice(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req *openAIRequest) (string, string, bool) {
+	transient := 0
 	for {
 		body, errBody := buildVeniceBody(*req, model)
 		if errBody != nil {
+			logRepair("ask failed: build: %v", errBody)
 			return "", "", false
 		}
 		resp, errDo := requireClient(client).Do(ctx, pluginapi.HTTPRequest{
@@ -1634,18 +1674,106 @@ func askVenice(ctx context.Context, client pluginapi.HostHTTPClient, storage aut
 			Headers: veniceHeaders(storage, false),
 			Body:    body,
 		})
-		if errDo != nil {
+		if errDo != nil && ctx.Err() != nil {
+			logRepair("ask stopped: %v", ctx.Err())
 			return "", "", false
 		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var reason string
+		var failure []byte
+		retryable := true
+		switch {
+		case errDo != nil:
+			reason = fmt.Sprintf("error=%q", logSnippet(errDo.Error(), repairLogSnippet*2, false))
+		case resp.StatusCode >= 200 && resp.StatusCode < 300:
 			content, reasoning, _, upstreamErr := collectVeniceText(resp.Body)
-			if strings.TrimSpace(content) == "" && strings.TrimSpace(reasoning) == "" && upstreamErr != "" {
-				return "", "", false
+			if strings.TrimSpace(content) != "" || strings.TrimSpace(reasoning) != "" || upstreamErr == "" {
+				return content, reasoning, true
 			}
-			return content, reasoning, true
+			reason = fmt.Sprintf("status=%d error_event=%q", resp.StatusCode, logSnippet(upstreamErr, repairLogSnippet*2, false))
+			failure = []byte(upstreamErr)
+		default:
+			reason = fmt.Sprintf("status=%d body=%d head=%q", resp.StatusCode, len(resp.Body), logSnippet(string(resp.Body), repairLogSnippet*2, false))
+			failure = resp.Body
+			retryable = transientStatus(resp.StatusCode)
 		}
-		if !promptTooLong(resp.Body) || !smallerTurn(req) {
+		if promptTooLong(failure) {
+			if smallerTurn(req) {
+				logRepair("ask too long, smaller parts turn_retry=%d", req.turnRetry)
+				continue
+			}
+			logRepair("ask failed: %s turn_retry=%d no smaller parts left", reason, req.turnRetry)
 			return "", "", false
+		}
+		logRepair("ask failed: try=%d %s", transient+1, reason)
+		if retryable && waitBeforeRetry(ctx, transient) {
+			transient++
+			continue
+		}
+		if ctx.Err() != nil {
+			logRepair("ask stopped: %v", ctx.Err())
+			return "", "", false
+		}
+		return streamAnswer(ctx, client, storage, model, *req)
+	}
+}
+
+// streamAnswer asks Venice as a stream, the way a main turn asks, after the
+// buffered tries brought nothing. The body is built anew, so the request gets
+// its own request id.
+func streamAnswer(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req openAIRequest) (string, string, bool) {
+	body, errBody := buildVeniceBody(req, model)
+	if errBody != nil {
+		logRepair("stream failed: build: %v", errBody)
+		return "", "", false
+	}
+	resp, errDo := requireClient(client).DoStream(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     chatURL,
+		Headers: veniceHeaders(storage, true),
+		Body:    body,
+	})
+	if errDo != nil {
+		logRepair("stream failed: error=%q", logSnippet(errDo.Error(), repairLogSnippet*2, false))
+		return "", "", false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		failure := readStreamErrorBody(ctx, resp.Chunks)
+		logRepair("stream failed: status=%d body=%d head=%q", resp.StatusCode, len(failure), logSnippet(string(failure), repairLogSnippet*2, false))
+		return "", "", false
+	}
+	joined, errRead := readWholeStream(ctx, resp.Chunks)
+	if errRead != nil {
+		logRepair("stream failed: read=%q bytes=%d", logSnippet(errRead.Error(), repairLogSnippet*2, false), len(joined))
+		return "", "", false
+	}
+	content, reasoning, _, upstreamErr := collectVeniceText(joined)
+	if strings.TrimSpace(content) == "" && strings.TrimSpace(reasoning) == "" && upstreamErr != "" {
+		logRepair("stream failed: error_event=%q", logSnippet(upstreamErr, repairLogSnippet*2, false))
+		return "", "", false
+	}
+	logRepair("stream answered content=%d reasoning=%d", len(content), len(reasoning))
+	return content, reasoning, true
+}
+
+// readWholeStream joins every chunk of a stream. It stops with an error when
+// a chunk carries one or ctx ends first.
+func readWholeStream(ctx context.Context, chunks <-chan pluginapi.HTTPStreamChunk) ([]byte, error) {
+	if chunks == nil {
+		return nil, nil
+	}
+	var body []byte
+	for {
+		select {
+		case <-ctx.Done():
+			return body, ctx.Err()
+		case chunk, open := <-chunks:
+			if !open {
+				return body, nil
+			}
+			body = append(body, chunk.Payload...)
+			if chunk.Err != nil {
+				return body, chunk.Err
+			}
 		}
 	}
 }
