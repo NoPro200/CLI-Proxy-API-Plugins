@@ -394,6 +394,10 @@ const synctuneAnnouncement = "Ich lese jetzt die Kernmodule der Resolver-Kette, 
 // ab" announces the files only through its separated particle.
 const synctuneSeparatedAnnouncement = "Ich schließe die Code-Exploration ab: sync.rs (WS-Hub), config.rs, library.rs und die Web-Client-Anzeige für die Quellen-Kennzeichnung."
 
+// synctuneCrateAnnouncement ended a turn although the announcement repair ran:
+// both of its rounds asked without reasoning and got no call back.
+const synctuneCrateAnnouncement = "Zuerst schaue ich mir die librespot-0.8-API in der lokalen Crate-Registry an (Session, Credentials, AudioFile), damit der neue Modul sofort korrekt kompiliert."
+
 func TestEndsWithAnnouncement(t *testing.T) {
 	cases := []struct {
 		content string
@@ -432,6 +436,7 @@ func TestEndsWithAnnouncement(t *testing.T) {
 		{"Ich schließe die Analyse damit ab.", false},
 		{"Ich gehe davon aus, dass es passt.", false},
 		{"Ich sehe an zwei Stellen Potenzial.", false},
+		{synctuneCrateAnnouncement, true},
 	}
 	for _, tc := range cases {
 		if got := endsWithAnnouncement(tc.content); got != tc.want {
@@ -1301,9 +1306,10 @@ func TestExecuteRepairsCutToolCall(t *testing.T) {
 }
 
 // A lead-in whose call stays lost must not end the client's turn as an answer:
-// two repair rounds, then an error the client reports and retries.
+// two repair rounds, each without and then with reasoning, then an error the
+// client reports and retries.
 func TestExecuteFailsWhenRepairRoundsFail(t *testing.T) {
-	client := &queuedClient{bodies: []string{cutLeadIn, cutLeadIn, cutLeadIn}}
+	client := &queuedClient{bodies: []string{cutLeadIn, cutLeadIn, cutLeadIn, cutLeadIn, cutLeadIn}}
 	_, err := NewExecutor().Execute(context.Background(), pluginapi.ExecutorRequest{
 		Model: "m", Payload: []byte(toolPayload), StorageJSON: []byte(freshStorage), HTTPClient: client,
 	})
@@ -1311,12 +1317,146 @@ func TestExecuteFailsWhenRepairRoundsFail(t *testing.T) {
 	if !errors.As(err, &status) || status.StatusCode() != 502 || !strings.Contains(err.Error(), "cut off the tool call") {
 		t.Fatalf("err = %v, want a 502 naming the lost call", err)
 	}
-	if len(client.requests) != 3 {
-		t.Fatalf("requests = %d, want two repair rounds", len(client.requests))
+	if len(client.requests) != 5 {
+		t.Fatalf("requests = %d, want two repair rounds of two tries", len(client.requests))
 	}
-	if !strings.Contains(string(client.requests[2]), "announced a step") {
+	for i, want := range []bool{false, true, false, true} {
+		if got := reasoningOf(t, client.requests[i+1]); got != want {
+			t.Errorf("repair request %d reasoning = %v, want %v", i+1, got, want)
+		}
+	}
+	if !strings.Contains(string(client.requests[3]), "announced a step") {
 		t.Fatal("the second repair round must name the announced step")
 	}
+}
+
+// reasoningOf reads the reasoning switch of a Venice request body.
+func reasoningOf(t *testing.T, body []byte) bool {
+	t.Helper()
+	var payload struct {
+		Reasoning bool `json:"reasoning"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	return payload.Reasoning
+}
+
+// statusClient answers each Venice request with the next queued status and body.
+type statusClient struct {
+	answers  []statusAnswer
+	requests [][]byte
+}
+
+type statusAnswer struct {
+	status int
+	body   string
+}
+
+func (c *statusClient) Do(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	c.requests = append(c.requests, req.Body)
+	answer := c.answers[0]
+	c.answers = c.answers[1:]
+	return pluginapi.HTTPResponse{StatusCode: answer.status, Body: []byte(answer.body)}, nil
+}
+
+func (c *statusClient) DoStream(context.Context, pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
+	return pluginapi.HTTPStreamResponse{}, errors.New("not used")
+}
+
+// announcementPayload is the SynchTune turn: Claude Code's tools and a user
+// request, after which GLM only announced its step.
+const announcementPayload = `{"model":"m","messages":[{"role":"user","content":"Baue den librespot-Provider ein."}],"tools":[{"type":"function","function":{"name":"list_files","parameters":{"type":"object"}}}]}`
+
+const listFilesCall = `{"kind":"content","content":"{\"tool_calls\":[{\"name\":\"list_files\",\"arguments\":{}}]}"}`
+
+func executeFinish(t *testing.T, client pluginapi.HostHTTPClient, payload string) (map[string]any, error) {
+	t.Helper()
+	resp, err := NewExecutor().Execute(context.Background(), pluginapi.ExecutorRequest{
+		Model: "m", Payload: []byte(payload), StorageJSON: []byte(freshStorage), HTTPClient: client,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var body map[string]any
+	if err := json.Unmarshal(resp.Payload, &body); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	return body["choices"].([]any)[0].(map[string]any), nil
+}
+
+// The SynchTune announcement turn: the round without reasoning loses the call
+// (Venice cuts GLM's own call format), the try with the client's reasoning
+// brings it, and the turn goes on with the announcement and its call.
+func TestAnnouncementRepairFallsBackToReasoning(t *testing.T) {
+	announcement := `{"kind":"content","content":` + mustJSON(t, synctuneCrateAnnouncement) + `}`
+	client := &queuedClient{bodies: []string{announcement, `{"kind":"content","content":""}`, listFilesCall}}
+	choice, err := executeFinish(t, client, announcementPayload)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if choice["finish_reason"] != "tool_calls" {
+		t.Fatalf("choice = %#v, want the announced call", choice)
+	}
+	if len(client.requests) != 3 || reasoningOf(t, client.requests[1]) || !reasoningOf(t, client.requests[2]) {
+		t.Fatalf("requests = %d, want the repair asked without, then with reasoning", len(client.requests))
+	}
+	message, _ := choice["message"].(map[string]any)
+	if content, _ := message["content"].(string); !strings.Contains(content, "librespot") {
+		t.Errorf("content = %q, want the announcement kept", content)
+	}
+}
+
+// A repair try that Venice refuses as too long is asked again with smaller
+// parts, and a reply that holds only an error event is no answer.
+func TestRepairTryRetriesTooLongAndSkipsErrorReply(t *testing.T) {
+	client := &statusClient{answers: []statusAnswer{
+		{200, cutLeadIn},
+		{413, `{"error":"userPromptTooLong"}`},
+		{200, listFilesCall},
+	}}
+	choice, err := executeFinish(t, client, toolPayload)
+	if err != nil || choice["finish_reason"] != "tool_calls" {
+		t.Fatalf("choice = %#v (%v), want the call after the smaller retry", choice, err)
+	}
+	if len(client.requests) != 3 || reasoningOf(t, client.requests[2]) {
+		t.Fatalf("requests = %d, want the smaller retry still without reasoning", len(client.requests))
+	}
+
+	client = &statusClient{answers: []statusAnswer{
+		{200, cutLeadIn},
+		{200, `{"kind":"error","error":"rate limited"}`},
+		{200, listFilesCall},
+	}}
+	choice, err = executeFinish(t, client, toolPayload)
+	if err != nil || choice["finish_reason"] != "tool_calls" {
+		t.Fatalf("choice = %#v (%v), want the call from the reasoning try", choice, err)
+	}
+	if len(client.requests) != 3 || !reasoningOf(t, client.requests[2]) {
+		t.Fatalf("requests = %d, want the error reply followed by the reasoning try", len(client.requests))
+	}
+}
+
+// A client that turned reasoning off is asked once per round: there is no
+// reasoning to fall back to.
+func TestRepairTryAsksSameBodyOnce(t *testing.T) {
+	payload := strings.Replace(toolPayload, `"model":"m"`, `"model":"m","reasoning_effort":"none"`, 1)
+	client := &queuedClient{bodies: []string{cutLeadIn, cutLeadIn, cutLeadIn}}
+	if _, err := executeFinish(t, client, payload); err == nil {
+		t.Fatal("want an error after the lost call")
+	}
+	if len(client.requests) != 3 {
+		t.Fatalf("requests = %d, want one try per repair round", len(client.requests))
+	}
+}
+
+func mustJSON(t *testing.T, s string) string {
+	t.Helper()
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 // Venice ends the stream where the model writes a cut marker, in the reasoning
@@ -1624,6 +1764,8 @@ func TestEmptyAnswerIsAnError(t *testing.T) {
 		`{"kind":"content","reasoning_content":"Hmm."}` + "\n" + `{"kind":"error","error":"daily limit reached"}`,
 		`{"kind":"content","content":""}`,
 		`{"kind":"content","content":""}`,
+		`{"kind":"content","content":""}`,
+		`{"kind":"content","content":""}`,
 	}}
 	_, err := NewExecutor().Execute(context.Background(), pluginapi.ExecutorRequest{
 		Model: "m", Payload: []byte(toolPayload), StorageJSON: []byte(freshStorage), HTTPClient: client,
@@ -1632,7 +1774,8 @@ func TestEmptyAnswerIsAnError(t *testing.T) {
 	if !errors.As(err, &status) || status.StatusCode() != 502 || !strings.Contains(err.Error(), "daily limit reached") {
 		t.Fatalf("err = %v, want a 502 with Venice's reason", err)
 	}
-	// The repair round asks without reasoning, so the call lands in the content.
+	// Each repair round asks without reasoning first, so the call lands in the
+	// content, then with the client's reasoning.
 	var retry map[string]any
 	if json.Unmarshal(client.requests[1], &retry) != nil || retry["reasoning"] != false {
 		t.Fatalf("repair request reasoning = %v, want false", retry["reasoning"])

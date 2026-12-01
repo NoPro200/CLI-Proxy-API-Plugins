@@ -1501,7 +1501,12 @@ func lastRun(text string, block *regexp.Regexp) string {
 }
 
 // askAgain sends the conversation once more with the unusable answer and a
-// correction prompt and returns Venice's new answer.
+// correction prompt and returns Venice's new answer. The first try asks
+// without reasoning, since a thinking model puts the call back into its
+// reasoning. When that try brings no usable answer, the second asks with the
+// reasoning the client wanted: GLM, made to answer without thinking, writes
+// its call in its own format, which Venice cuts off, and so the repair gave
+// up and the client's turn ended after the announcement.
 func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req openAIRequest, partial, prompt string) (string, bool) {
 	retry := req
 	retry.Messages = append([]openAIMessage(nil), req.Messages...)
@@ -1509,24 +1514,70 @@ func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage auth
 		retry.Messages = append(retry.Messages, openAIMessage{Role: "assistant", Content: partial})
 	}
 	retry.Messages = append(retry.Messages, openAIMessage{Role: "user", Content: prompt})
-	// A thinking model puts the call back into its reasoning, so the repair
-	// round asks without reasoning where the model allows that.
-	retry.ReasoningEffort = "none"
-	body, errBody := buildVeniceBody(retry, model)
-	if errBody != nil {
-		return "", false
+	efforts := []string{"none"}
+	if !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") {
+		efforts = append(efforts, req.ReasoningEffort)
 	}
-	resp, errDo := requireClient(client).Do(ctx, pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     chatURL,
-		Headers: veniceHeaders(storage, false),
-		Body:    body,
-	})
-	if errDo != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", false
+	best, answered := "", false
+	var asked []byte
+	for _, effort := range efforts {
+		retry.ReasoningEffort = effort
+		// A model without a reasoning switch gets the same request for both
+		// efforts; asking twice would only cost time.
+		if body, errBody := buildVeniceBody(retry, model); errBody == nil && asked != nil && bytes.Equal(body, asked) {
+			continue
+		}
+		// retry keeps the smaller parts a turn refused as too long needed, so
+		// the next try does not hit the same limit.
+		content, reasoning, ok := askVenice(ctx, client, storage, model, &retry)
+		asked, _ = buildVeniceBody(retry, model)
+		if !ok {
+			continue
+		}
+		answered = true
+		answer := withReasoningCall(req, content, reasoning)
+		if strings.TrimSpace(answer) == "" {
+			continue
+		}
+		if !needsToolRepair(req, answer) {
+			return answer, true
+		}
+		if best == "" {
+			best = answer
+		}
 	}
-	content, reasoning, _, _ := collectVeniceText(resp.Body)
-	return withReasoningCall(req, content, reasoning), true
+	return best, answered
+}
+
+// askVenice sends one buffered request and retries a turn Venice refuses as
+// too long with smaller parts. It reports false when Venice sends no answer,
+// such as an error status or only an error event.
+func askVenice(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req *openAIRequest) (string, string, bool) {
+	for {
+		body, errBody := buildVeniceBody(*req, model)
+		if errBody != nil {
+			return "", "", false
+		}
+		resp, errDo := requireClient(client).Do(ctx, pluginapi.HTTPRequest{
+			Method:  http.MethodPost,
+			URL:     chatURL,
+			Headers: veniceHeaders(storage, false),
+			Body:    body,
+		})
+		if errDo != nil {
+			return "", "", false
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			content, reasoning, _, upstreamErr := collectVeniceText(resp.Body)
+			if strings.TrimSpace(content) == "" && strings.TrimSpace(reasoning) == "" && upstreamErr != "" {
+				return "", "", false
+			}
+			return content, reasoning, true
+		}
+		if !promptTooLong(resp.Body) || !smallerTurn(req) {
+			return "", "", false
+		}
+	}
 }
 
 // collectVeniceText joins the assistant text of a buffered Venice response and
