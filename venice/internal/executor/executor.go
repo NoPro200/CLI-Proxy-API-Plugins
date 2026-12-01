@@ -1849,13 +1849,16 @@ func openAICompletion(content, reasoning, upstreamID, model string, req openAIRe
 	return raw
 }
 
-// sseData frames a stream chunk as an SSE data line. The host's translator to
-// Claude's format (openai/claude, ConvertOpenAIResponseToClaude) drops every
+// sseData frames a stream chunk as one complete SSE event. The host's translator
+// to Claude's format (openai/claude, ConvertOpenAIResponseToClaude) drops every
 // chunk without the "data:" prefix, so Claude Code got a stream of nothing but
 // message_delta and message_stop and fell back to a request without streaming.
-// The other translators strip the prefix when it is there.
+// OpenAI clients go through the host's SSE deframer, which releases an event
+// only at its blank line: without it the whole answer arrived as one glued
+// chunk and CPA reported "upstream stream closed before any chunk carried
+// finish_reason". The translators trim the prefix and the blank line.
 func sseData(raw []byte) []byte {
-	return append([]byte("data: "), raw...)
+	return append(append([]byte("data: "), raw...), "\n\n"...)
 }
 
 func openAIStreamChunks(ctx context.Context, in <-chan pluginapi.HTTPStreamChunk, model string, req openAIRequest) <-chan pluginapi.ExecutorStreamChunk {

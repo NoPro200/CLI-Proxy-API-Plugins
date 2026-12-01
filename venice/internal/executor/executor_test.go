@@ -170,10 +170,10 @@ func TestOpenAIStreamChunksConvertsVeniceStream(t *testing.T) {
 		if chunk.Err != nil {
 			t.Fatalf("stream chunk error: %v", chunk.Err)
 		}
-		// The host's translator to Claude's format drops chunks without "data:";
-		// the others strip it, so every chunk carries it.
-		if !strings.HasPrefix(string(chunk.Payload), "data: {") {
-			t.Fatalf("plugin stream chunk must be an SSE data line: %q", string(chunk.Payload))
+		// The host's translator to Claude's format drops chunks without "data:",
+		// and its SSE deframer holds every chunk until a blank line ends it.
+		if !strings.HasPrefix(string(chunk.Payload), "data: {") || !strings.HasSuffix(string(chunk.Payload), "}\n\n") {
+			t.Fatalf("plugin stream chunk must be one complete SSE event: %q", string(chunk.Payload))
 		}
 		frames = append(frames, string(chunk.Payload))
 	}
