@@ -1,12 +1,15 @@
 package models
 
 import (
+	"bytes"
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	authpkg "github.com/trungking/cpa-plugin-venice/internal/auth"
 )
 
 func TestModelsForAuthListsOnlyModelsTheWebAppOffers(t *testing.T) {
@@ -139,5 +142,72 @@ func TestLimitedModelsReportTheirRealWindow(t *testing.T) {
 		if window, listed := want[model.ID]; listed && (model.ContextLength != window || model.InputTokenLimit != window) {
 			t.Errorf("%s: context %d, input limit %d; want %d", model.ID, model.ContextLength, model.InputTokenLimit, window)
 		}
+	}
+}
+
+// countingClient counts the requests that reach the client it wraps.
+type countingClient struct {
+	pluginapi.HostHTTPClient
+	calls *int
+}
+
+func (c countingClient) Do(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	*c.calls++
+	return c.HostHTTPClient.Do(ctx, req)
+}
+
+// On the server no chat request had a web model list, because only the model
+// listing fetched it, so no model counted as limited. EnsureWebIDs fetches it
+// before a chat request, logs why a fetch failed and waits before it tries
+// again.
+func TestEnsureWebIDsFetchesTheWebList(t *testing.T) {
+	var logged bytes.Buffer
+	t.Cleanup(func() {
+		webIDs.Store(nil)
+		webFetchAt.Store(0)
+		webLog = os.Stderr
+	})
+	webIDs.Store(nil)
+	webFetchAt.Store(0)
+	webLog = &logged
+	storage, err := authpkg.ParseStorage([]byte(`{"type":"venice","cookie":"__client=x","authorization":"Bearer x","authorization_expires_at":"2099-01-01T00:00:00Z"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	EnsureWebIDs(ctx, nil, storage)
+	if WebIndexLoaded() || webFetchAt.Load() != 0 {
+		t.Fatal("EnsureWebIDs without a client tried a fetch")
+	}
+
+	var calls int
+	failing := countingClient{webCatalogClient{webStatus: 500}, &calls}
+	EnsureWebIDs(ctx, failing, storage)
+	EnsureWebIDs(ctx, failing, storage)
+	if WebIndexLoaded() {
+		t.Fatal("a failed fetch loaded a web model list")
+	}
+	if calls != 1 {
+		t.Fatalf("a failed fetch was repeated at once: %d requests", calls)
+	}
+	if !strings.Contains(logged.String(), "web model list failed") {
+		t.Fatalf("the failed fetch was not logged: %q", logged.String())
+	}
+
+	webFetchAt.Store(0)
+	calls = 0
+	working := countingClient{webCatalogClient{}, &calls}
+	EnsureWebIDs(ctx, working, storage)
+	if !WebIndexLoaded() {
+		t.Fatal("no web model list after a working fetch")
+	}
+	if got, ok := WebID(TextKind, "zai-org-glm-5-2"); !ok || got != "zai-org-glm-5.2" {
+		t.Fatalf("WebID(text, zai-org-glm-5-2) = %q, %v; want zai-org-glm-5.2", got, ok)
+	}
+	webFetchAt.Store(0)
+	EnsureWebIDs(ctx, working, storage)
+	if calls != 1 {
+		t.Fatalf("a loaded web model list was fetched again: %d requests", calls)
 	}
 }

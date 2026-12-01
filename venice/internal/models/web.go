@@ -3,7 +3,11 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"os"
 	"sync/atomic"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 	authpkg "github.com/trungking/cpa-plugin-venice/internal/auth"
@@ -85,6 +89,45 @@ func Reasoning(webID string) (ReasoningMode, bool) {
 func LimitedContext(webID string) bool {
 	index := webIDs.Load()
 	return index != nil && index.limited[webID]
+}
+
+// WebIndexLoaded reports whether a web model list arrived.
+func WebIndexLoaded() bool { return webIDs.Load() != nil }
+
+// webFetchAt is when EnsureWebIDs last tried to fetch the web model list, in
+// unix seconds, so a fetch that fails is not repeated on every request.
+var webFetchAt atomic.Int64
+
+// webFetchEvery is how many seconds EnsureWebIDs waits before it tries again.
+const webFetchEvery = 60
+
+// webLog receives why EnsureWebIDs got no web model list.
+var webLog io.Writer = os.Stderr
+
+// EnsureWebIDs fetches the web model list when none arrived yet. Only the model
+// listing filled it before, and on the server no request ran with it:
+// LimitedContext was false for every model, so limited models got the whole
+// chat and Claude Code compacted after almost every step.
+func EnsureWebIDs(ctx context.Context, client pluginapi.HostHTTPClient, storage *authpkg.Storage) {
+	if webIDs.Load() != nil || client == nil || storage == nil {
+		return
+	}
+	now := time.Now().Unix()
+	last := webFetchAt.Load()
+	if now-last < webFetchEvery || !webFetchAt.CompareAndSwap(last, now) {
+		return
+	}
+	body, errFetch := authpkg.FetchWebModels(ctx, client, storage)
+	if errFetch != nil {
+		fmt.Fprintf(webLog, "venice context: web model list failed: %v\n", errFetch)
+		return
+	}
+	index := indexWebModels(body)
+	if index == nil || len(index.ids) == 0 {
+		fmt.Fprintf(webLog, "venice context: web model list held no models (%d bytes)\n", len(body))
+		return
+	}
+	webIDs.Store(index)
 }
 
 func refreshWebIDs(ctx context.Context, client pluginapi.HostHTTPClient, storageJSON []byte) {

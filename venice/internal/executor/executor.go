@@ -118,6 +118,7 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	if errStorage != nil {
 		return pluginapi.ExecutorResponse{}, errStorage
 	}
+	ensureWebIDs(ctx, req.HTTPClient, storage)
 	openReq, veniceBody, model, errBuild := buildVeniceRequest(req)
 	if errBuild != nil {
 		return pluginapi.ExecutorResponse{}, errBuild
@@ -184,6 +185,7 @@ func (e *Executor) ExecuteStream(ctx context.Context, req pluginapi.ExecutorRequ
 	if errStorage != nil {
 		return pluginapi.ExecutorStreamResponse{}, errStorage
 	}
+	ensureWebIDs(ctx, req.HTTPClient, storage)
 	openReq, veniceBody, model, errBuild := buildVeniceRequest(req)
 	if errBuild != nil {
 		return pluginapi.ExecutorStreamResponse{}, errBuild
@@ -266,6 +268,11 @@ func (e *Executor) HttpRequest(ctx context.Context, req pluginapi.ExecutorHTTPRe
 	return pluginapi.ExecutorHTTPResponse{StatusCode: resp.StatusCode, Headers: resp.Headers, Body: resp.Body}, nil
 }
 
+// ensureWebIDs loads the web model list before a chat request, so the request
+// knows whether its model runs with a small context. Tests swap it out to keep
+// their fake clients free of the extra request.
+var ensureWebIDs = models.EnsureWebIDs
+
 func refreshedStorage(ctx context.Context, req pluginapi.ExecutorRequest) (*authpkg.Storage, error) {
 	storage, errParse := authpkg.ParseStorage(req.StorageJSON)
 	if errParse != nil {
@@ -304,11 +311,11 @@ func buildVeniceRequest(req pluginapi.ExecutorRequest) (openAIRequest, []byte, s
 func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) {
 	openReq.limitedContext = models.LimitedContext(veniceModel)
 	systemPrompt, prompt := splitMessages(openReq)
+	before := len(prompt)
 	if openReq.limitedContext {
-		before := len(prompt)
 		prompt = fitLimitedContext(systemPrompt, prompt, limitedContextBudget)
-		logContext(veniceModel, systemPrompt, prompt, before)
 	}
+	logContext(veniceModel, openReq.limitedContext, systemPrompt, prompt, before)
 	mode, known := models.Reasoning(veniceModel)
 	reasoning, prefix := reasoningFor(openReq, mode, known)
 	prompt = prefixLastUserMessage(prompt, prefix)
@@ -564,9 +571,10 @@ func trimReminders(content string, limit int) string {
 	})
 }
 
-// logContext logs the size of what a limited model is sent, so a loop of
-// compactions and re-reads shows in the log.
-func logContext(model, system string, prompt []map[string]string, before int) {
+// logContext logs the model, whether it counts as limited and the size of what
+// it is sent, so a loop of compactions and re-reads shows in the log, and so
+// does a request that ran without the web model list (index=false).
+func logContext(model string, limited bool, system string, prompt []map[string]string, before int) {
 	if repairLog == nil {
 		return
 	}
@@ -577,7 +585,7 @@ func logContext(model, system string, prompt []map[string]string, before int) {
 			first = len(message["content"])
 		}
 	}
-	fmt.Fprintf(repairLog, "venice context: model=%s system=%d first=%d total=%d messages=%d->%d\n", model, len(system), first, total, before, len(prompt))
+	fmt.Fprintf(repairLog, "venice context: model=%s limited=%t index=%t system=%d first=%d total=%d messages=%d->%d\n", model, limited, models.WebIndexLoaded(), len(system), first, total, before, len(prompt))
 }
 
 // shrinkMessage shortens one older message: Claude Code's system reminders go,
@@ -1291,7 +1299,9 @@ func textOnlyRequest(req openAIRequest) bool {
 }
 
 // announceMaxRunes bounds the sentence endsWithAnnouncement reads; a longer one
-// is an explanation, not an announced step.
+// is an explanation, not an announced step. Parenthetical asides do not count:
+// "Jetzt fixe ich die Compile-Fehler in x.rs (…177 characters…) und lese …"
+// ran over the bound and the turn ended on it.
 const announceMaxRunes = 300
 
 var (
@@ -1368,7 +1378,7 @@ func wordSet(words string) map[string]bool {
 // check the config.", rather than finishing, asking or offering.
 func endsWithAnnouncement(content string) bool {
 	sentence := lastSentence(content)
-	if sentence == "" || utf8.RuneCountInString(sentence) > announceMaxRunes || strings.HasSuffix(sentence, "?") {
+	if sentence == "" || utf8.RuneCountInString(announceParenthetical.ReplaceAllString(sentence, " ")) > announceMaxRunes || strings.HasSuffix(sentence, "?") {
 		return false
 	}
 	s := strings.ReplaceAll(strings.ToLower(sentence), "’", "'")

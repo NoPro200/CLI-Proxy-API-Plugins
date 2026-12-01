@@ -17,11 +17,13 @@ import (
 	"github.com/trungking/cpa-plugin-venice/internal/models"
 )
 
-// TestMain keeps the repair rounds' log lines out of the test output and lets
-// failing repair tries go on without waiting.
+// TestMain keeps the repair rounds' log lines out of the test output, lets
+// failing repair tries go on without waiting and keeps the web model list
+// fetch away from the fake clients.
 func TestMain(m *testing.M) {
 	repairLog = io.Discard
 	repairBackoff = nil
+	ensureWebIDs = func(context.Context, pluginapi.HostHTTPClient, *authpkg.Storage) {}
 	os.Exit(m.Run())
 }
 
@@ -534,6 +536,7 @@ func TestInvertedAnnouncement(t *testing.T) {
 		want    bool
 	}{
 		{inversionAnnouncement, true},
+		{"Jetzt fixe ich die bekannten Compile-Fehler in spotify_audio.rs (stray n, async AudioFile::open, instabiles stream_len, fehlende io-Traits, promote-Receiver, unbenutzte Imports, plus get_or_try_init → get_or_init, da die Zelle selbst schon Result hält) und lese parallel main.rs und state.rs für die Verdrahtung.", true},
 		{"Vor dem Schreiben kläre ich noch den letzten Punkt.", true},
 		{"Nach dem Build starte ich die Tests.", true},
 		{"Deshalb lese ich jetzt main.rs.", true},
