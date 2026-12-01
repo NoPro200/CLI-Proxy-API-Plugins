@@ -1129,8 +1129,8 @@ func needsToolRepair(req openAIRequest, content string) bool {
 	if !toolsEnabled(req) {
 		return false
 	}
-	if _, ok := toolCallsFor(req, content); ok {
-		return false
+	if calls, ok := toolCallsFor(req, content); ok {
+		return incompleteToolCalls(req, calls)
 	}
 	return cutToolCall(content) || (endsWithAnnouncement(content) && !textOnlyRequest(req))
 }
@@ -1158,6 +1158,7 @@ var (
 	announceTimeAfter     = regexp.MustCompile(`^ich (\p{L}+)(?: \p{L}+){0,2} (?:jetzt|nun|als nächstes|gleich|zuerst|zunächst|erstmal|erst mal|erst einmal|direkt|sofort|noch|kurz|mal|als erstes)(?:[\s,.!:;]|$)`)
 	announceNegation      = regexp.MustCompile(`(?:^|[\s,.!:;])(?:nicht|nichts|kein|keine|keinen|keinem|keiner|nie|niemals|nirgends|not|never|nothing|nowhere)(?:[\s,.!:;]|$)|n't`)
 	announceOffer         = regexp.MustCompile(`(?:^|[\s,.!:;])(?:wenn du|wenn ihr|wenn sie|falls|sobald du|soll ich|möchtest du|willst du|könntest du|kannst du|solltest du|if you|would you|when you|once you|should i|want me|you could|you can|you should|you might)(?:[\s,.!:;]|$)`)
+	announceClauseBreak   = regexp.MustCompile(`(?:[:;,]|\s[–—-])\s+`)
 )
 
 // germanActionVerbs are first-person verbs of a step a tool carries out.
@@ -1212,10 +1213,14 @@ func endsWithAnnouncement(content string) bool {
 	if announceNegation.MatchString(s) || announceOffer.MatchString(s) {
 		return false
 	}
-	// "Plan: ich lese jetzt X" announces behind a label.
-	parts := strings.Split(s, ": ")
-	for k := range parts {
-		candidate := strings.TrimRight(strings.Join(parts[k:], ": "), ":. ")
+	// "Plan: ich lese jetzt X" or "Die Prüfung ist abgeschlossen; jetzt lese ich
+	// X" announces behind a label or a closed clause.
+	starts := []int{0}
+	for _, loc := range announceClauseBreak.FindAllStringIndex(s, -1) {
+		starts = append(starts, loc[1])
+	}
+	for _, start := range starts {
+		candidate := strings.TrimRight(s[start:], ":. ")
 		if announces(candidate) || announces(announceLead.ReplaceAllString(candidate, "")) {
 			return true
 		}
@@ -1423,7 +1428,7 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 	content = withReasoningCall(req, content, reasoning)
 	switch {
 	case ask == nil:
-	case needsToolRepair(req, content) && !cutToolCall(content):
+	case needsToolRepair(req, content) && !brokenToolCall(req, content):
 		// An answer that only announced its step keeps its text; the call the
 		// step needs is added behind it.
 		logRepair("start kind=announce content=%d reasoning=%d head=%q", len(content), len(reasoning), logSnippet(content, repairLogSnippet, false))
@@ -1432,10 +1437,10 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 			if !ok {
 				continue
 			}
-			if calls, parsed := toolCallsFor(req, again); parsed {
+			if calls, parsed := usableToolCalls(req, again); parsed {
 				logRepair("fixed kind=announce by=%s", repairPromptKind(prompt))
 				joined := strings.TrimSpace(content + "\n\n" + formatAssistantToolCalls(calls))
-				if _, fine := toolCallsFor(req, joined); fine {
+				if _, fine := usableToolCalls(req, joined); fine {
 					return joined, nil
 				}
 				return again, nil
@@ -1448,7 +1453,7 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 		// often needs that nudge before it writes the call.
 		for _, prompt := range []string{toolRepairPrompt, toolRepairFollowUpPrompt} {
 			if again, ok := ask(ctx, content, withRepairPlan(prompt, reasoning)); ok {
-				if _, parsed := toolCallsFor(req, again); parsed || answersInText(req, again) {
+				if _, parsed := usableToolCalls(req, again); parsed || answersInText(req, again) {
 					logRepair("fixed kind=cut by=%s call=%t", repairPromptKind(prompt), parsed)
 					return again, nil
 				}
@@ -1469,7 +1474,7 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 	// A lead-in or an unreadable call still left after the repair rounds is no
 	// answer: sent as one, it ends the client's turn right after "...:". An
 	// announcement still reads as text, so it stays.
-	if ask != nil && cutToolCall(content) && needsToolRepair(req, content) {
+	if _, parsed := toolCallsFor(req, content); ask != nil && !parsed && cutToolCall(content) && needsToolRepair(req, content) {
 		return "", errCutToolCall
 	}
 	return content, nil
@@ -1536,7 +1541,7 @@ func callsInReasoning(req openAIRequest, reasoning string) ([]openAIToolCall, bo
 	}
 	offered := offeredToolNames(req)
 	for _, tail := range tails {
-		calls, ok := toolCallsFor(req, tail)
+		calls, ok := usableToolCalls(req, tail)
 		if !ok {
 			continue
 		}
@@ -1601,7 +1606,7 @@ func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage *aut
 		content, reasoning, ok := askVenice(ctx, client, storage, model, &retry)
 		asked, _ = buildVeniceBody(retry, model)
 		answer := withReasoningCall(req, content, reasoning)
-		_, parsed := toolCallsFor(req, answer)
+		_, parsed := usableToolCalls(req, answer)
 		logRepair("try kind=%s effort=%s ok=%t content=%d reasoning=%d parsed=%t repair=%t head=%q reasoning_tail=%q",
 			repairPromptKind(prompt), effort, ok, len(content), len(reasoning), parsed, needsToolRepair(req, answer),
 			logSnippet(content, repairLogSnippet, false), logSnippet(reasoning, repairLogSnippet, true))
@@ -2352,6 +2357,48 @@ func offeredToolSchemas(req openAIRequest) []toolSchema {
 		}
 	}
 	return schemas
+}
+
+// incompleteToolCalls spots calls the client cannot run: arguments that are no
+// JSON object, or a call to an offered tool without an argument its schema
+// requires. After long chats Venice sends Read {}; Claude Code fails it and
+// the model often stops after the error.
+func incompleteToolCalls(req openAIRequest, calls []openAIToolCall) bool {
+	schemas := offeredToolSchemas(req)
+	for _, call := range calls {
+		args := map[string]any{}
+		if raw := strings.TrimSpace(call.Function.Arguments); raw != "" && json.Unmarshal([]byte(raw), &args) != nil {
+			return true
+		}
+		for _, schema := range schemas {
+			if schema.name != call.Function.Name {
+				continue
+			}
+			for _, key := range schema.required {
+				if _, given := args[key]; !given {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// usableToolCalls reads the answer's tool calls when the client can run them all.
+func usableToolCalls(req openAIRequest, content string) ([]openAIToolCall, bool) {
+	calls, ok := toolCallsFor(req, content)
+	if !ok || incompleteToolCalls(req, calls) {
+		return nil, false
+	}
+	return calls, true
+}
+
+// brokenToolCall spots an answer whose tool call is cut off or incomplete.
+func brokenToolCall(req openAIRequest, content string) bool {
+	if calls, ok := toolCallsFor(req, content); ok {
+		return incompleteToolCalls(req, calls)
+	}
+	return cutToolCall(content)
 }
 
 // inferToolName names a call the model wrote without its name: the offered tool

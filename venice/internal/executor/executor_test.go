@@ -501,6 +501,80 @@ func TestAnnouncedStepGetsItsCall(t *testing.T) {
 	}
 }
 
+// librespotAnnouncement ended a turn on v0.8.26: the step comes after a clause
+// closed by a semicolon, so the split at ": " never reached it.
+const librespotAnnouncement = "Die API-Verifikation ist abgeschlossen; jetzt lese ich die Server-Quellen, die ich anfassen werde, und prüfe die verfügbaren librespot-Versionen."
+
+func TestAnnouncementBehindClosedClause(t *testing.T) {
+	cases := []struct {
+		content string
+		want    bool
+	}{
+		{librespotAnnouncement, true},
+		{"Erledigt, jetzt lese ich state.rs.", true},
+		{"Die Tests laufen – als Nächstes prüfe ich die Imports.", true},
+		{"Fertig, ich habe alles geprüft.", false},
+		{"Die Analyse ist abgeschlossen; soll ich die Datei jetzt lesen?", false},
+		{"Die Analyse ist abgeschlossen; wenn du willst, lese ich die Datei.", false},
+	}
+	for _, tc := range cases {
+		if got := endsWithAnnouncement(tc.content); got != tc.want {
+			t.Errorf("endsWithAnnouncement(%q) = %v, want %v", tc.content, got, tc.want)
+		}
+	}
+}
+
+// readTool offers Read with its schema, so a call without file_path is incomplete.
+var readTool = openAIRequest{Tools: []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}}`)}}
+
+// After long chats Venice sent Read {}; Claude Code failed all four calls and
+// the turn ended after the model's next announcement.
+func TestEmptyToolCallGetsRepaired(t *testing.T) {
+	empty := `{"tool_calls":[{"name":"Read","arguments":{}}]}`
+	full := `{"tool_calls":[{"name":"Read","arguments":{"file_path":"src/main.rs"}}]}`
+	if !needsToolRepair(readTool, empty) {
+		t.Errorf("needsToolRepair(%q) = false, want true", empty)
+	}
+	if needsToolRepair(readTool, full) {
+		t.Errorf("needsToolRepair(%q) = true, want false", full)
+	}
+	if _, ok := usableToolCalls(readTool, empty); ok {
+		t.Errorf("usableToolCalls(%q) took the empty call", empty)
+	}
+
+	// The repair round's complete call replaces the empty one.
+	rounds := 0
+	fixed := func(context.Context, string, string) (string, bool) { rounds++; return full, true }
+	content, err := repairAnswer(context.Background(), readTool, empty, "", fixed)
+	calls, ok := toolCallsFor(readTool, content)
+	if err != nil || !ok || len(calls) != 1 || !strings.Contains(calls[0].Function.Arguments, "src/main.rs") || rounds != 1 {
+		t.Fatalf("content = %q, rounds = %d (%v), want the repaired call", content, rounds, err)
+	}
+
+	// A round that brings the empty call again is no repair.
+	rounds = 0
+	again := func(context.Context, string, string) (string, bool) { rounds++; return empty, true }
+	content, err = repairAnswer(context.Background(), readTool, empty, "", again)
+	if err != nil || content != empty || rounds != 2 {
+		t.Errorf("content = %q, rounds = %d (%v), want the original after two rounds", content, rounds, err)
+	}
+
+	// When the repair fails, the original call still goes out; the client's
+	// error tells the model what was missing.
+	failed := func(context.Context, string, string) (string, bool) { return "", false }
+	content, err = repairAnswer(context.Background(), readTool, empty, "", failed)
+	if err != nil || content != empty {
+		t.Errorf("content = %q (%v), want the original call", content, err)
+	}
+
+	// A complete call needs no round.
+	rounds = 0
+	content, err = repairAnswer(context.Background(), readTool, full, "", fixed)
+	if err != nil || content != full || rounds != 0 {
+		t.Errorf("content = %q, rounds = %d (%v), want the call untouched", content, rounds, err)
+	}
+}
+
 // deepseekDSMLCall is DeepSeek V4.1 Flash's raw answer from an OpenWebUI terminal chat.
 const deepseekDSMLCall = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search_tools\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">run shell command terminal exec</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
 
