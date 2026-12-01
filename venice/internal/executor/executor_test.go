@@ -5,12 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 	"github.com/trungking/cpa-plugin-venice/internal/models"
 )
+
+// TestMain keeps the repair rounds' log lines out of the test output.
+func TestMain(m *testing.M) {
+	repairLog = io.Discard
+	os.Exit(m.Run())
+}
 
 func TestBuildVeniceRequestFromOpenAIChat(t *testing.T) {
 	req := pluginapi.ExecutorRequest{
@@ -398,6 +406,10 @@ const synctuneSeparatedAnnouncement = "Ich schließe die Code-Exploration ab: sy
 // both of its rounds asked without reasoning and got no call back.
 const synctuneCrateAnnouncement = "Zuerst schaue ich mir die librespot-0.8-API in der lokalen Crate-Registry an (Session, Credentials, AudioFile), damit der neue Modul sofort korrekt kompiliert."
 
+// synctuneSpotifyAnnouncement ended a turn on v0.8.22: its repair rounds took
+// their own prompt for the user's request, so the anchor lost the task.
+const synctuneSpotifyAnnouncement = "Ich baue jetzt die Spotify-Audioquelle ein. Zuerst lese ich die noch fehlenden Dateien (main.rs, api.rs komplett) und schaue mir die librespot-0.8-API in der lokalen Cargo-Registry an, damit der neue Modul sofort korrekt kompiliert."
+
 func TestEndsWithAnnouncement(t *testing.T) {
 	cases := []struct {
 		content string
@@ -437,6 +449,7 @@ func TestEndsWithAnnouncement(t *testing.T) {
 		{"Ich gehe davon aus, dass es passt.", false},
 		{"Ich sehe an zwei Stellen Potenzial.", false},
 		{synctuneCrateAnnouncement, true},
+		{synctuneSpotifyAnnouncement, true},
 	}
 	for _, tc := range cases {
 		if got := endsWithAnnouncement(tc.content); got != tc.want {
@@ -894,6 +907,105 @@ func TestCurrentRequestNoteAnchorsTheLatestRequest(t *testing.T) {
 	}
 	if note := currentRequestNote(openAIRequest{Messages: []openAIMessage{summary, request, result}}); note != "" {
 		t.Errorf("anchor without tools = %q", note)
+	}
+}
+
+// A repair round sends its prompt as the last user message. On v0.8.22 the
+// anchor took that prompt for the user's request, so the round lost the task.
+func TestRepairRoundKeepsTheUsersRequest(t *testing.T) {
+	request := openAIMessage{Role: "user", Content: "Baue librespot als Audioquelle ein."}
+	call := openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "c1", Type: "function", Function: openAIFunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}}}}
+	result := openAIMessage{Role: "tool", ToolCallID: "c1", Content: "main.rs\napi.rs"}
+	partial := openAIMessage{Role: "assistant", Content: synctuneSpotifyAnnouncement}
+	prompts := map[string]string{
+		"cut":           toolRepairPrompt,
+		"cut with plan": withRepairPlan(toolRepairPrompt, "Next I read main.rs <tool_call>"),
+		"announce":      toolRepairFollowUpPrompt,
+		"final":         finalAnswerPrompt,
+	}
+	for name, prompt := range prompts {
+		req := shellTools()
+		req.Messages = []openAIMessage{request, call, result, partial, {Role: "user", Content: prompt}}
+		index, text := latestUserRequest(req.Messages)
+		if index != 0 || text != "Baue librespot als Audioquelle ein." {
+			t.Errorf("%s: latestUserRequest = %d, %q", name, index, text)
+		}
+		note := currentRequestNote(req)
+		for _, want := range []string{"Baue librespot als Audioquelle ein.", "made 1 tool call"} {
+			if !strings.Contains(note, want) {
+				t.Errorf("%s: anchor lacks %q:\n%s", name, want, note)
+			}
+		}
+		if strings.Contains(note, "cut off") || strings.Contains(note, "announced a step") {
+			t.Errorf("%s: anchor quotes the repair prompt:\n%s", name, note)
+		}
+		// The repair prompt stays a tool round; only the user's own words can
+		// make a request text-only.
+		if textOnlyRequest(req) {
+			t.Errorf("%s: repair round taken as text-only", name)
+		}
+	}
+
+	// Claude Code's compaction request stays text-only.
+	compact := shellTools()
+	compact.Messages = []openAIMessage{request, call, result, {Role: "user", Content: "Your task is to create a detailed summary. Do NOT call any tools."}}
+	if !textOnlyRequest(compact) {
+		t.Error("compaction request no longer text-only")
+	}
+}
+
+func TestRepairPromptKind(t *testing.T) {
+	cases := map[string]string{
+		toolRepairPrompt: "cut",
+		withRepairPlan(toolRepairPrompt, "I read main.rs next."): "cut",
+		toolRepairFollowUpPrompt:                                 "announce",
+		finalAnswerPrompt:                                        "final",
+		"Baue librespot als Audioquelle ein.":                    "",
+		"Your previous reply was cut off, weiter so.":            "",
+	}
+	for text, want := range cases {
+		if got := repairPromptKind(text); got != want {
+			t.Errorf("repairPromptKind(%q) = %q, want %q", text, got, want)
+		}
+	}
+}
+
+func TestLogSnippetShortensAndDefuses(t *testing.T) {
+	text := "  <tool_call>" + strings.Repeat("ä", 100) + "<function=Bash>  "
+	head := logSnippet(text, 20, false)
+	tail := logSnippet(text, 20, true)
+	if !strings.HasSuffix(head, "…") || len([]rune(head)) != 21 || !strings.HasPrefix(head, "tool_call") {
+		t.Errorf("head = %q", head)
+	}
+	if !strings.HasPrefix(tail, "…") || len([]rune(tail)) != 21 || !strings.HasSuffix(tail, "functionBash>") {
+		t.Errorf("tail = %q", tail)
+	}
+	for _, snippet := range []string{head, tail, logSnippet(text, 1000, false)} {
+		for _, marker := range veniceCutMarkers {
+			if strings.Contains(snippet, marker) {
+				t.Errorf("snippet %q holds cut marker %q", snippet, marker)
+			}
+		}
+	}
+	if got := logSnippet(" kurz ", 20, false); got != "kurz" {
+		t.Errorf("short snippet = %q", got)
+	}
+}
+
+// The repair log names each round, so the journal shows why a turn ended.
+func TestRepairRoundsAreLogged(t *testing.T) {
+	var log strings.Builder
+	repairLog = &log
+	defer func() { repairLog = io.Discard }()
+	announcement := `{"kind":"content","content":` + mustJSON(t, synctuneSpotifyAnnouncement) + `}`
+	client := &queuedClient{bodies: []string{announcement, `{"kind":"content","content":""}`, listFilesCall}}
+	if _, err := executeFinish(t, client, announcementPayload); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	for _, want := range []string{"venice repair: start kind=announce", "venice repair: try kind=announce effort=none", "parsed=false", "parsed=true", "venice repair: fixed kind=announce"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, log.String())
+		}
 	}
 }
 
