@@ -44,6 +44,9 @@ type openAIRequest struct {
 	// turnRetry counts retries after "userPromptTooLong"; each halves the parts
 	// long messages are cut into.
 	turnRetry int
+	// limitedContext marks a model whose context Venice cuts (see
+	// models.LimitedContext); its tool list is sent in a compact form.
+	limitedContext bool
 }
 
 type openAIMessage struct {
@@ -299,9 +302,12 @@ func buildVeniceRequest(req pluginapi.ExecutorRequest) (openAIRequest, []byte, s
 
 // buildVeniceBody turns an OpenAI chat request into a Venice web chat payload.
 func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) {
+	openReq.limitedContext = models.LimitedContext(veniceModel)
 	systemPrompt, prompt := splitMessages(openReq)
-	if models.LimitedContext(veniceModel) {
+	if openReq.limitedContext {
+		before := len(prompt)
 		prompt = fitLimitedContext(systemPrompt, prompt, limitedContextBudget)
+		logContext(veniceModel, systemPrompt, prompt, before)
 	}
 	mode, known := models.Reasoning(veniceModel)
 	reasoning, prefix := reasoningFor(openReq, mode, known)
@@ -469,10 +475,11 @@ var toolResultHeader = regexp.MustCompile(`(?m)^Tool result[^\n]*:\n`)
 
 // fitLimitedContext brings a chat within budget itself, so the model keeps its
 // task and knows what it has done, instead of Venice cutting the oldest part.
-// The current turn stays whole. Older messages give way in this order: tool
-// results down to their heads, Claude Code's system reminders, long texts down
-// to their starts (the first message, the task or summary, keeps more), and
-// last the oldest messages after the first.
+// The current turn stays whole. Older messages give way in this order: old
+// tool results down to their heads, the system reminders in the first message
+// (the files Claude Code restored after compacting) down to their starts, the
+// oldest messages after the first, the recent turns, and last the first
+// message, the task or summary, down to its start.
 func fitLimitedContext(system string, prompt []map[string]string, budget int) []map[string]string {
 	size := func() int {
 		n := len(system)
@@ -495,9 +502,24 @@ func fitLimitedContext(system string, prompt []map[string]string, budget int) []
 	// latest result: needing a file and its test together, it read the two by
 	// turns, 110 times.
 	recent := max(0, keep-recentContextMessages)
-	for i := 0; i < recent && size() > budget; i++ {
-		prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], i == 0)
+	for i := 1; i < recent && size() > budget; i++ {
+		prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], false)
 	}
+	// The first message holds Claude Code's compaction summary and the files and
+	// skills it restored after it, as system reminders. Dropping those whole
+	// made the model read the files again, which filled the context, which made
+	// Claude Code compact again: a loop of re-reading instead of working. So the
+	// reminders shrink step by step to their starts, and the summary stays.
+	original := prompt[0]["content"]
+	trimFirst := func(limits ...int) {
+		for _, limit := range limits {
+			if keep == 0 || size() <= budget {
+				return
+			}
+			prompt[0]["content"] = trimReminders(original, limit)
+		}
+	}
+	trimFirst(16000)
 	// Then the oldest messages after the first go, before the recent turns
 	// shrink: in a long chat even shortened, hundreds of old messages filled
 	// the budget. Dropping a pair keeps the roles alternating.
@@ -508,8 +530,12 @@ func fitLimitedContext(system string, prompt []map[string]string, budget int) []
 		keep -= 2
 		dropped += 2
 	}
-	for i := 0; i < keep && size() > budget; i++ {
-		prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], i == 0)
+	trimFirst(8000, 4000, 2000)
+	for i := 1; i < keep && size() > budget; i++ {
+		prompt[i]["content"] = shrinkMessage(prompt[i]["role"], prompt[i]["content"], false)
+	}
+	if keep > 0 && size() > budget {
+		prompt[0]["content"] = shrinkMessage(prompt[0]["role"], prompt[0]["content"], true)
 	}
 	for keep >= 3 && size() > budget {
 		prompt = append(prompt[:1], prompt[3:]...)
@@ -526,16 +552,47 @@ func fitLimitedContext(system string, prompt []map[string]string, budget int) []
 // turns of call and result) that fitLimitedContext shortens last.
 const recentContextMessages = 6
 
+// trimReminders cuts each of Claude Code's system reminders in content that is
+// longer than limit down to its start, with a note, and keeps the rest as is.
+func trimReminders(content string, limit int) string {
+	return systemReminderBlock.ReplaceAllStringFunc(content, func(block string) string {
+		if len(block) <= limit {
+			return block
+		}
+		body := strings.TrimSuffix(block, "</system-reminder>")
+		return cutBytes(body, limit) + fmt.Sprintf("\n[… %d more characters left out to fit this model's context; read the file again only if you need them.]\n</system-reminder>", len(body)-len(cutBytes(body, limit)))
+	})
+}
+
+// logContext logs the size of what a limited model is sent, so a loop of
+// compactions and re-reads shows in the log.
+func logContext(model, system string, prompt []map[string]string, before int) {
+	if repairLog == nil {
+		return
+	}
+	total, first := len(system), 0
+	for i, message := range prompt {
+		total += len(message["content"])
+		if i == 0 {
+			first = len(message["content"])
+		}
+	}
+	fmt.Fprintf(repairLog, "venice context: model=%s system=%d first=%d total=%d messages=%d->%d\n", model, len(system), first, total, before, len(prompt))
+}
+
 // shrinkMessage shortens one older message: Claude Code's system reminders go,
 // tool results keep their heads, the arguments of earlier calls their starts
 // (as valid JSON, so the model does not learn broken calls from the history),
-// and other text its start. The first message, the task or summary, keeps more.
+// and other text its start. The first message, the task or summary, keeps more,
+// and its reminders, the files restored after a compaction, keep their starts.
 func shrinkMessage(role, content string, first bool) string {
 	limit := 1500
 	if first {
 		limit = 12000
+		content = strings.TrimSpace(trimReminders(content, 600))
+	} else {
+		content = strings.TrimSpace(systemReminderBlock.ReplaceAllString(content, ""))
 	}
-	content = strings.TrimSpace(systemReminderBlock.ReplaceAllString(content, ""))
 	if role == "user" {
 		if toolResultHeader.MatchString(content) {
 			return shortenToolResults(content)
@@ -1073,7 +1130,7 @@ func toolInstructions(req openAIRequest) string {
 	if !toolsEnabled(req) {
 		return ""
 	}
-	toolsRaw, _ := json.Marshal(req.Tools)
+	toolsRaw := toolsListing(req)
 	choiceRaw, _ := json.Marshal(req.ToolChoice)
 	hint := ""
 	if offersTool(req, callToolName) {
@@ -1092,6 +1149,97 @@ Available tools:
 
 tool_choice:
 %s`, hint, string(toolsRaw), string(choiceRaw)))
+}
+
+// toolsListing renders the offered tools for the system prompt. Claude Code's
+// tools came to about 100,000 characters, mostly descriptions full of usage
+// advice. For a model whose context Venice cuts, that left little room for the
+// chat, so the files Claude Code restored after compacting were cut away, the
+// model read them again, and Claude Code compacted again. For such a model each
+// description keeps its start and the schemas keep their structure.
+func toolsListing(req openAIRequest) []byte {
+	if !req.limitedContext {
+		raw, _ := json.Marshal(req.Tools)
+		return raw
+	}
+	var out bytes.Buffer
+	out.WriteByte('[')
+	for i, tool := range req.Tools {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.Write(compactTool(tool))
+	}
+	out.WriteByte(']')
+	return out.Bytes()
+}
+
+// compactTool shortens the descriptions of one tool, in the OpenAI form
+// {"type":"function","function":{...}} or the Anthropic form with
+// input_schema. A tool it cannot read stays as it is.
+func compactTool(raw json.RawMessage) []byte {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var tool map[string]any
+	if decoder.Decode(&tool) != nil {
+		return raw
+	}
+	target := tool
+	if function, ok := tool["function"].(map[string]any); ok {
+		target = function
+	}
+	if description, ok := target["description"].(string); ok {
+		target["description"] = shortDescription(description, 600)
+	}
+	for _, key := range []string{"parameters", "input_schema"} {
+		if schema, ok := target[key]; ok {
+			target[key] = shortenSchema(schema)
+		}
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(tool) != nil {
+		return raw
+	}
+	return bytes.TrimSpace(out.Bytes())
+}
+
+// shortenSchema cuts the descriptions in a JSON schema down to their starts.
+func shortenSchema(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, item := range typed {
+			if text, ok := item.(string); ok && key == "description" {
+				typed[key] = shortDescription(text, 200)
+				continue
+			}
+			typed[key] = shortenSchema(item)
+		}
+	case []any:
+		for i, item := range typed {
+			typed[i] = shortenSchema(item)
+		}
+	}
+	return value
+}
+
+// shortDescription keeps the start of a description: whole paragraphs while
+// they fit in limit bytes, and at least the first, cut to limit.
+func shortDescription(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= limit {
+		return text
+	}
+	paragraphs := strings.Split(text, "\n\n")
+	kept := paragraphs[0]
+	for _, paragraph := range paragraphs[1:] {
+		if len(kept)+2+len(paragraph) > limit {
+			break
+		}
+		kept += "\n\n" + paragraph
+	}
+	return strings.TrimSpace(cutBytes(kept, limit)) + " …"
 }
 
 func offersTool(req openAIRequest, name string) bool {
@@ -1156,9 +1304,17 @@ var (
 	announceEnglish       = regexp.MustCompile(`^(?:i'll|i will|i'm going to|i am going to|i'm gonna|let me|let's|let us)(?: (?:now|next|first|then|quickly|also|just|go ahead and))? (\p{L}+)`)
 	announceMarkerFirst   = regexp.MustCompile(`^(?:jetzt|nun|als nächstes|zuerst|zunächst|als erstes|danach|anschließend|dann|im nächsten schritt|gleich) (\p{L}+) ich(?:[\s,.!:;]|$)`)
 	announceTimeAfter     = regexp.MustCompile(`^ich (\p{L}+)(?: \p{L}+){0,2} (?:jetzt|nun|als nächstes|gleich|zuerst|zunächst|erstmal|erst mal|erst einmal|direkt|sofort|noch|kurz|mal|als erstes)(?:[\s,.!:;]|$)`)
-	announceNegation      = regexp.MustCompile(`(?:^|[\s,.!:;])(?:nicht|nichts|kein|keine|keinen|keinem|keiner|nie|niemals|nirgends|not|never|nothing|nowhere)(?:[\s,.!:;]|$)|n't`)
-	announceOffer         = regexp.MustCompile(`(?:^|[\s,.!:;])(?:wenn du|wenn ihr|wenn sie|falls|sobald du|soll ich|möchtest du|willst du|könntest du|kannst du|solltest du|if you|would you|when you|once you|should i|want me|you could|you can|you should|you might)(?:[\s,.!:;]|$)`)
-	announceClauseBreak   = regexp.MustCompile(`(?:[:;,]|\s[–—-])\s+`)
+	// announceInverted reads a German step behind a leading phrase, where the
+	// verb comes before "ich": "vor dem schreiben kläre ich noch x".
+	announceInverted = regexp.MustCompile(`^(?:(?:vor|nach|bevor|nachdem|für|zur|zum|um|bei|beim|mit|im|am|in|auf|als|zu|wegen|während|ab|an|aus|seit|ohne|über|unter|statt|anstatt)(?: [^\s,;:–—]+){1,6}?|daher|deshalb|deswegen|dafür|dazu|dabei|damit|hierfür|hierzu|außerdem|zusätzlich|parallel|vorher|zuvor|abschließend|stattdessen|trotzdem) (\p{L}+) ich(?:[\s,.!:;]|$)`)
+	// announceVerbFirst reads a clause behind a comma that starts with its verb:
+	// "um das zu prüfen, lese ich main.rs".
+	announceVerbFirst = regexp.MustCompile(`^(\p{L}+) ich(?:[\s,.!:;]|$)`)
+	// announceStepMarker marks a clause as the next step rather than a statement.
+	announceStepMarker  = regexp.MustCompile(`(?:^|\s)(?:jetzt|nun|noch|gleich|zuerst|zunächst|erstmal|erst mal|erst einmal|direkt|sofort|kurz|als nächstes|als erstes|im nächsten schritt)(?:[\s,.!:;]|$)`)
+	announceNegation    = regexp.MustCompile(`(?:^|[\s,.!:;])(?:nicht|nichts|kein|keine|keinen|keinem|keiner|nie|niemals|nirgends|not|never|nothing|nowhere)(?:[\s,.!:;]|$)|n't`)
+	announceOffer       = regexp.MustCompile(`(?:^|[\s,.!:;])(?:wenn du|wenn ihr|wenn sie|falls|sobald du|soll ich|möchtest du|willst du|könntest du|kannst du|solltest du|bei bedarf|auf wunsch|sag bescheid|gib bescheid|if you|would you|when you|once you|should i|want me|you could|you can|you should|you might|let me know)(?:[\s,.!:;]|$)`)
+	announceClauseBreak = regexp.MustCompile(`(?:[:;,]|\s[–—-])\s+`)
 )
 
 // germanActionVerbs are first-person verbs of a step a tool carries out.
@@ -1168,7 +1324,7 @@ var germanActionVerbs = wordSet(`lese les schaue schau gucke guck prüfe überpr
 	füge entferne lösche ersetze korrigiere behebe fixe aktualisiere installiere kompiliere wende mache mach
 	kümmere setze richte refaktoriere verschiebe benenne kopiere erweitere binde integriere fahre probiere
 	versuche sammle committe pushe speichere spiele räume bereinige bearbeite überarbeite arbeite bereite
-	werfe`)
+	werfe kläre ermittle recherchiere inspiziere vergleiche`)
 
 // englishActionVerbs are verbs of a step a tool carries out, after "Let me" or "I'll".
 var englishActionVerbs = wordSet(`read check look open run search grep inspect examine create write update
@@ -1181,7 +1337,14 @@ var englishActionVerbs = wordSet(`read check look open run search grep inspect e
 var announceVetoVerbs = wordSet(`habe hab hatte hätte bin war wäre kann konnte könnte muss musste müsste
 	soll sollte darf durfte dürfte will wollte möchte würde weiß denke glaube hoffe meine finde sehe verstehe
 	empfehle brauche bräuchte warte frage fasse erkläre zeige gebe melde bedanke danke freue stimme lasse
-	belasse höre stoppe beende schließe`)
+	belasse höre stoppe beende schließe helfe stehe bleibe schlage rate`)
+
+// germanClauseWords open subordinate clauses or fill the verb slot without a
+// verb: "das problem ist gelöst, wie ich jetzt sehe".
+var germanClauseWords = wordSet(`wie was wer wo ob dass daß wenn weil da als bevor nachdem sobald damit sodass
+	womit wobei worauf woran wofür die der das den dem des denen deren dessen welche welcher welches welchen
+	falls obwohl sofern während indem bis seit solange ehe und oder aber sondern denn doch also so auch nur
+	noch schon jetzt nun dann hier dort`)
 
 // germanInfinitiveExtras are infinitives of steps whose stem is no listed verb.
 var germanInfinitiveExtras = wordSet(`ansehen nachsehen durchsehen vornehmen angehen durchgehen sammeln`)
@@ -1221,7 +1384,8 @@ func endsWithAnnouncement(content string) bool {
 	}
 	for _, start := range starts {
 		candidate := strings.TrimRight(s[start:], ":. ")
-		if announces(candidate) || announces(announceLead.ReplaceAllString(candidate, "")) {
+		if announces(candidate) || announces(announceLead.ReplaceAllString(candidate, "")) ||
+			(start > 0 && invertedStep(announceVerbFirst, candidate)) {
 			return true
 		}
 	}
@@ -1252,7 +1416,20 @@ func announces(s string) bool {
 			}
 		}
 	}
-	return false
+	return invertedStep(announceInverted, s)
+}
+
+// invertedStep reads a German sentence whose verb comes before "ich" as a step:
+// a known action verb, a separated step, or another verb with a step marker
+// such as "jetzt" or "noch".
+func invertedStep(pattern *regexp.Regexp, s string) bool {
+	m := pattern.FindStringSubmatch(s)
+	if m == nil {
+		return false
+	}
+	verb := m[1]
+	return germanActionVerbs[verb] || separatedStep(verb, s) ||
+		(!announceVetoVerbs[verb] && !germanClauseWords[verb] && !pastTense(verb) && announceStepMarker.MatchString(s))
 }
 
 // germanSeparableSteps maps first-person verbs whose step shows only in their

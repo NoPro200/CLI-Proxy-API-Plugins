@@ -524,6 +524,39 @@ func TestAnnouncementBehindClosedClause(t *testing.T) {
 	}
 }
 
+// German puts the verb second: after a leading phrase the step reads "kläre
+// ich", not "ich kläre". This answer ended Claude Code's turn without a call.
+const inversionAnnouncement = "Die Verifikation ist abgeschlossen; vor dem Schreiben von spotify_audio.rs kläre ich noch den letzten kritischen Punkt: wann genau check_catalogue feuert und ob der Pfad dann schon steht."
+
+func TestInvertedAnnouncement(t *testing.T) {
+	cases := []struct {
+		content string
+		want    bool
+	}{
+		{inversionAnnouncement, true},
+		{"Vor dem Schreiben kläre ich noch den letzten Punkt.", true},
+		{"Nach dem Build starte ich die Tests.", true},
+		{"Deshalb lese ich jetzt main.rs.", true},
+		{"Um das zu prüfen, lese ich main.rs.", true},
+		{"Nach dem Lesen habe ich alles geprüft.", false},
+		{"Bei Fragen helfe ich gerne weiter.", false},
+		{"Für die Zukunft schlage ich vor, X zu nutzen.", false},
+		{"Damit schließe ich die Analyse ab.", false},
+		{"Zum Abschluss fasse ich zusammen.", false},
+		{"Vor dem Commit lief ich die Tests.", false},
+		{"Daher gehe ich davon aus, dass es funktioniert.", false},
+		{"In Summe komme ich zu dem Schluss, dass X passt.", false},
+		{"Bei Bedarf passe ich das gerne an.", false},
+		{"Das Problem ist gelöst, wie ich jetzt sehe.", false},
+		{"Für weitere Fragen stehe ich gerne zur Verfügung.", false},
+	}
+	for _, tc := range cases {
+		if got := endsWithAnnouncement(tc.content); got != tc.want {
+			t.Errorf("endsWithAnnouncement(%q) = %v, want %v", tc.content, got, tc.want)
+		}
+	}
+}
+
 // readTool offers Read with its schema, so a call without file_path is incomplete.
 var readTool = openAIRequest{Tools: []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}}`)}}
 
@@ -1283,13 +1316,111 @@ func TestLimitedContextKeepsTaskAndCurrentTurn(t *testing.T) {
 	if !strings.Contains(joined, "call the tool again") && !strings.Contains(joined, "were left out here") {
 		t.Error("older results must give way visibly")
 	}
-	if strings.Contains(joined, "skills skills") {
+	// The files Claude Code restored after compacting keep their starts with a
+	// note instead of vanishing; deleted, the model read them all again.
+	if !strings.Contains(joined, "<system-reminder>skills skills") || !strings.Contains(joined, "more characters left out") {
+		t.Error("old system reminders must keep their starts with a note")
+	}
+	if strings.Count(joined, "skills") >= 3000 {
 		t.Error("old system reminders must give way")
 	}
 	// A chat within the budget stays as it is.
 	small := []map[string]string{{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "weiter"}}
 	if fitted := fitLimitedContext("sys", small, limitedContextBudget); len(fitted) != 3 || fitted[2]["content"] != "weiter" {
 		t.Errorf("small chat changed: %v", fitted)
+	}
+}
+
+// After compacting, Claude Code restores the files it worked on as system
+// reminders in the first message. They stay whole while older messages can
+// give way; cut away, the model read them all again and Claude Code compacted
+// again after each step.
+func TestLimitedContextKeepsRestoredFiles(t *testing.T) {
+	restored := "<system-reminder>Called the Read tool: main.rs\nRESTORED-START\n" + strings.Repeat("let restored = 1;\n", 500) + "RESTORED-END</system-reminder>"
+	messages := []openAIMessage{
+		{Role: "system", Content: strings.Repeat("Claude Code system prompt. ", 1000)},
+		{Role: "user", Content: []any{
+			map[string]any{"type": "text", "text": compactionSummaryStart + ".\n8. Current Work: spotify_audio.rs schreiben"},
+			map[string]any{"type": "text", "text": restored},
+		}},
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("r%d", i)
+		messages = append(messages,
+			openAIMessage{Role: "assistant", ToolCalls: []openAIToolCall{{ID: id, Type: "function", Function: openAIFunctionCall{Name: "Read", Arguments: fmt.Sprintf(`{"file_path":"f%d.rs"}`, i)}}}},
+			openAIMessage{Role: "tool", ToolCallID: id, Content: fmt.Sprintf("FILE%d\n", i) + strings.Repeat("fn line() { let x = 1; }\n", 800)},
+		)
+	}
+	req := shellTools()
+	req.Messages = messages
+	system, prompt := splitMessages(req)
+	prompt = fitLimitedContext(system, prompt, limitedContextBudget)
+	size := len(system)
+	for _, message := range prompt {
+		size += len(message["content"])
+	}
+	if size > limitedContextBudget {
+		t.Fatalf("fitted chat has %d bytes, over the budget %d", size, limitedContextBudget)
+	}
+	if first := prompt[0]["content"]; !strings.Contains(first, restored) || !strings.Contains(first, "Current Work: spotify_audio.rs schreiben") {
+		t.Errorf("the summary and the restored file must stay whole, first message:\n%.300s", first)
+	}
+}
+
+// trimReminders cuts long system reminders to their starts with a note and
+// leaves short ones and the text around them as they are.
+func TestTrimReminders(t *testing.T) {
+	short := "<system-reminder>kurz</system-reminder>"
+	long := "<system-reminder>HEAD " + strings.Repeat("body ", 2000) + "</system-reminder>"
+	content := "Summary.\n" + short + "\n" + long + "\nTask."
+	if got := trimReminders(content, len(long)); got != content {
+		t.Error("reminders within the limit must stay as they are")
+	}
+	got := trimReminders(content, 1000)
+	if !strings.HasPrefix(got, "Summary.\n"+short+"\n<system-reminder>HEAD body") || !strings.HasSuffix(got, "</system-reminder>\nTask.") {
+		t.Errorf("trimmed content lost its frame:\n%s", got)
+	}
+	if !strings.Contains(got, "more characters left out") || strings.Count(got, "</system-reminder>") != 2 || len(got) > 1300 {
+		t.Errorf("long reminder must keep about 1000 bytes and a note, got %d bytes:\n%s", len(got), got)
+	}
+}
+
+// For a model with a limited context the tool list keeps the names, the
+// schemas and the starts of the descriptions. Claude Code's full list, about
+// 100,000 characters, left no room for the files it restored after compacting.
+func TestToolsListingIsCompactForLimitedContext(t *testing.T) {
+	advice := strings.Repeat("Usage advice that goes on and on. ", 60)
+	paramAdvice := strings.Repeat("More words about this parameter. ", 30)
+	req := openAIRequest{Tools: []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"Read","description":"Reads a file.\n\n` + advice + `","parameters":{"type":"object","properties":{"file_path":{"type":"string","description":"` + paramAdvice + `"},"description":{"type":"string","description":"` + paramAdvice + `"},"limit":{"type":"number","maximum":2000}},"required":["file_path"]}}}`),
+		json.RawMessage(`{"name":"Grep","description":"Searches <files> & more.\n\n` + advice + `","input_schema":{"type":"object","properties":{"pattern":{"type":"string","description":"` + paramAdvice + `"}},"required":["pattern"]}}`),
+	}}
+	original := make([]string, len(req.Tools))
+	for i, tool := range req.Tools {
+		original[i] = string(tool)
+	}
+	full, _ := json.Marshal(req.Tools)
+	if got := toolsListing(req); string(got) != string(full) {
+		t.Error("a model with a full context must get the full tool list")
+	}
+	req.limitedContext = true
+	compact := string(toolsListing(req))
+	if len(compact)*3 > len(full) {
+		t.Errorf("compact list has %d bytes of %d, want far fewer", len(compact), len(full))
+	}
+	var tools []map[string]any
+	if err := json.Unmarshal([]byte(compact), &tools); err != nil || len(tools) != 2 {
+		t.Fatalf("compact list is no list of two tools: %v\n%s", err, compact)
+	}
+	for _, want := range []string{`"name":"Read"`, `"name":"Grep"`, `"required":["file_path"]`, `"required":["pattern"]`, `"file_path":{`, `"description":{"description":"More words`, `"maximum":2000`, "Reads a file. …", "Searches <files> & more. …"} {
+		if !strings.Contains(compact, want) {
+			t.Errorf("compact list lost %q:\n%s", want, compact)
+		}
+	}
+	for i, tool := range req.Tools {
+		if string(tool) != original[i] {
+			t.Errorf("tool %d changed in the request", i)
+		}
 	}
 }
 
