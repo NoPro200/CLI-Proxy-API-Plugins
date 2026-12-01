@@ -390,6 +390,10 @@ func TestNeedsToolRepair(t *testing.T) {
 // files to read, wrote no call, and the client took the turn as done.
 const synctuneAnnouncement = "Ich lese jetzt die Kernmodule der Resolver-Kette, damit librespot sich sauber vor yt-dlp einfügt: state.rs (Audio-Auflösung), stream.rs, spotify.rs, downloads.rs und model.rs."
 
+// synctuneSeparatedAnnouncement ended a turn after a compaction: "schließe ...
+// ab" announces the files only through its separated particle.
+const synctuneSeparatedAnnouncement = "Ich schließe die Code-Exploration ab: sync.rs (WS-Hub), config.rs, library.rs und die Web-Client-Anzeige für die Quellen-Kennzeichnung."
+
 func TestEndsWithAnnouncement(t *testing.T) {
 	cases := []struct {
 		content string
@@ -414,6 +418,20 @@ func TestEndsWithAnnouncement(t *testing.T) {
 		{"Ich werde das im Hinterkopf behalten.", false},
 		{"Fertig, die Datei ist angelegt.", false},
 		{"So startest du den Server:\n```\nich lese jetzt die datei.\n```", false},
+		{synctuneSeparatedAnnouncement, true},
+		{"Jetzt sehe ich mir state.rs an.", true},
+		{"Ich sehe mir sync.rs (WS-Hub) und config.rs an.", true},
+		{"Ich gehe die Module durch und prüfe die Imports.", true},
+		{"Ich schließe jetzt die Analyse ab.", true},
+		{"Ich nehme mir die Tests vor.", true},
+		{"Ich werfe einen Blick auf library.rs.", true},
+		{"Ich nehme an, dass es klappt.", false},
+		{"Ich stelle fest, dass alles läuft.", false},
+		{"Ich sehe das als Fehler an.", false},
+		{"Ich schließe mich an.", false},
+		{"Ich schließe die Analyse damit ab.", false},
+		{"Ich gehe davon aus, dass es passt.", false},
+		{"Ich sehe an zwei Stellen Potenzial.", false},
 	}
 	for _, tc := range cases {
 		if got := endsWithAnnouncement(tc.content); got != tc.want {

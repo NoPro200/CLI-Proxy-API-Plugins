@@ -1109,7 +1109,8 @@ var germanActionVerbs = wordSet(`lese les schaue schau gucke guck prüfe überpr
 	ändere schreibe schreib implementiere rufe führe hole lade checke check kontrolliere verifiziere ergänze
 	füge entferne lösche ersetze korrigiere behebe fixe aktualisiere installiere kompiliere wende mache mach
 	kümmere setze richte refaktoriere verschiebe benenne kopiere erweitere binde integriere fahre probiere
-	versuche sammle committe pushe speichere spiele räume bereinige bearbeite überarbeite arbeite bereite`)
+	versuche sammle committe pushe speichere spiele räume bereinige bearbeite überarbeite arbeite bereite
+	werfe`)
 
 // englishActionVerbs are verbs of a step a tool carries out, after "Let me" or "I'll".
 var englishActionVerbs = wordSet(`read check look open run search grep inspect examine create write update
@@ -1175,7 +1176,7 @@ func announces(s string) bool {
 			}
 		}
 	}
-	if m := announceGermanVerb.FindStringSubmatch(s); m != nil && germanActionVerbs[m[1]] {
+	if m := announceGermanVerb.FindStringSubmatch(s); m != nil && (germanActionVerbs[m[1]] || separatedStep(m[1], s)) {
 		return true
 	}
 	if m := announceEnglish.FindStringSubmatch(s); m != nil && englishActionVerbs[m[1]] {
@@ -1184,9 +1185,58 @@ func announces(s string) bool {
 	for _, pattern := range []*regexp.Regexp{announceMarkerFirst, announceTimeAfter} {
 		if m := pattern.FindStringSubmatch(s); m != nil {
 			verb := m[1]
-			if germanActionVerbs[verb] || (!announceVetoVerbs[verb] && !pastTense(verb)) {
+			if germanActionVerbs[verb] || separatedStep(verb, s) || (!announceVetoVerbs[verb] && !pastTense(verb)) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// germanSeparableSteps maps first-person verbs whose step shows only in their
+// separated particle ("ich schließe die exploration ab", "ich sehe mir a.rs
+// an") to those particles. Without the particle they state or close instead.
+var germanSeparableSteps = map[string]map[string]bool{
+	"schließe": wordSet(`ab`),
+	"sehe":     wordSet(`an nach durch`),
+	"gehe":     wordSet(`an durch`),
+	"nehme":    wordSet(`vor`),
+	"stelle":   wordSet(`fertig um sicher`),
+	"trage":    wordSet(`ein nach`),
+	"ziehe":    wordSet(`hinzu heran nach`),
+}
+
+var (
+	announceParenthetical = regexp.MustCompile(`\([^)]*\)`)
+	announceClauseEnd     = regexp.MustCompile(`[,;:]|[.!?](?:\s|$)|\s[–—-]\s`)
+)
+
+// germanClauseJoins follow a particle that ends its clause: "ich gehe die
+// module durch und prüfe ...".
+var germanClauseJoins = wordSet(`und dann danach anschließend sowie`)
+
+// germanSeparatedVetoes turn a separated verb into a closing or a judgement:
+// "ich schließe die analyse damit ab", "ich sehe das als fehler an".
+var germanSeparatedVetoes = wordSet(`als hiermit damit somit`)
+
+// separatedStep spots a separable verb whose particle closes its main clause,
+// which then announces a step: "ich schließe die code-exploration ab: a.rs".
+func separatedStep(verb, s string) bool {
+	particles := germanSeparableSteps[verb]
+	if particles == nil {
+		return false
+	}
+	s = announceParenthetical.ReplaceAllString(s, " ")
+	if loc := announceClauseEnd.FindStringIndex(s); loc != nil {
+		s = s[:loc[0]]
+	}
+	words := strings.Fields(s)
+	for i, word := range words {
+		if germanSeparatedVetoes[word] {
+			return false
+		}
+		if i >= 2 && particles[word] && (i == len(words)-1 || germanClauseJoins[words[i+1]]) {
+			return true
 		}
 	}
 	return false
