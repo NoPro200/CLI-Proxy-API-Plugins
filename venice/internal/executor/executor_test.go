@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1959,7 +1960,7 @@ func askLogged(t *testing.T, ctx context.Context, client pluginapi.HostHTTPClien
 	var log strings.Builder
 	repairLog = &log
 	defer func() { repairLog = io.Discard }()
-	content, _, ok := askVenice(ctx, client, authpkg.Storage{}, "m", &req)
+	content, _, ok := askVenice(ctx, client, &authpkg.Storage{}, "m", &req)
 	return content, ok, log.String()
 }
 
@@ -1972,6 +1973,102 @@ func withRepairBackoff(t *testing.T, waits ...time.Duration) {
 	saved := repairBackoff
 	repairBackoff = waits
 	t.Cleanup(func() { repairBackoff = saved })
+}
+
+// authRoutingClient answers Venice's Clerk and user-session lookups with a
+// fresh token and hands chat requests to the script, so a test sees which
+// token each repair try sent.
+type authRoutingClient struct {
+	scriptedClient
+	jwt       string
+	refreshes int
+	chatAuth  []string
+}
+
+func newAuthRoutingClient(script scriptedClient) *authRoutingClient {
+	claims, _ := json.Marshal(map[string]any{"exp": 4102444800, "sub": "user_test"})
+	jwt := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + "." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
+	return &authRoutingClient{scriptedClient: script, jwt: jwt}
+}
+
+func (c *authRoutingClient) Do(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	switch {
+	case strings.HasPrefix(req.URL, "https://clerk.venice.ai/v1/client?"):
+		c.refreshes++
+		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"response":{"last_active_session_id":"sess_test","sessions":[{"id":"sess_test","last_active_token":{"jwt":"` + c.jwt + `"},"user":{"id":"user_test"}}]}}`)}, nil
+	case strings.Contains(req.URL, "/tokens?"):
+		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"jwt":"` + c.jwt + `"}`)}, nil
+	case strings.HasPrefix(req.URL, "https://outerface.venice.ai/api/user/session"):
+		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"token":"` + c.jwt + `"}`)}, nil
+	}
+	c.chatAuth = append(c.chatAuth, req.Headers.Get("Authorization"))
+	return c.scriptedClient.Do(ctx, req)
+}
+
+func (c *authRoutingClient) DoStream(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
+	c.chatAuth = append(c.chatAuth, req.Headers.Get("Authorization"))
+	return c.scriptedClient.DoStream(ctx, req)
+}
+
+// A repair try after a long answer fetches a new token first: the one the
+// turn started with has run out by then, and Venice refuses it with 401.
+func TestRepairTryRenewsAnExpiredToken(t *testing.T) {
+	client := newAuthRoutingClient(scriptedClient{do: []scriptedReply{{status: 200, body: `{"kind":"content","content":"Fertig."}`}}})
+	storage := &authpkg.Storage{Cookie: "__client=x", Authorization: "Bearer old", AuthorizationExpiresAt: time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)}
+	req := plainRepairRequest()
+	answer, _, ok := askVenice(context.Background(), client, storage, "m", &req)
+	if !ok || answer != "Fertig." {
+		t.Fatalf("answer = %q (%t), want the repair answer", answer, ok)
+	}
+	if client.refreshes != 1 || len(client.chatAuth) != 1 || client.chatAuth[0] != "Bearer "+client.jwt {
+		t.Fatalf("refreshes = %d, chat auth = %q; want one refresh before a try with the new token", client.refreshes, client.chatAuth)
+	}
+}
+
+// A token Venice calls expired before its stated end gets one forced renewal
+// and the try goes out again, buffered or streamed.
+func TestRepairTryRetriesOnceAfterExpiredSession(t *testing.T) {
+	valid := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	expired := scriptedReply{status: 401, body: `{"error":"Expired Clerk session"}`}
+
+	client := newAuthRoutingClient(scriptedClient{do: []scriptedReply{expired, {status: 200, body: `{"kind":"content","content":"Fertig."}`}}})
+	storage := &authpkg.Storage{Cookie: "__client=x", Authorization: "Bearer old", AuthorizationExpiresAt: valid}
+	req := plainRepairRequest()
+	var log strings.Builder
+	repairLog = &log
+	answer, _, ok := askVenice(context.Background(), client, storage, "m", &req)
+	repairLog = io.Discard
+	if !ok || answer != "Fertig." {
+		t.Fatalf("answer = %q (%t), want the retried answer", answer, ok)
+	}
+	if client.refreshes != 1 || len(client.chatAuth) != 2 || client.chatAuth[0] != "Bearer old" || client.chatAuth[1] != "Bearer "+client.jwt {
+		t.Fatalf("refreshes = %d, chat auth = %q; want the old token, one refresh, then the new token", client.refreshes, client.chatAuth)
+	}
+	if !strings.Contains(log.String(), "renewing auth") {
+		t.Errorf("log = %q, want the renewal logged", log.String())
+	}
+
+	client = newAuthRoutingClient(scriptedClient{
+		do:     []scriptedReply{{status: 400, body: `{"error":"invalid model"}`}},
+		stream: []scriptedReply{expired, {status: 200, body: `{"kind":"content","content":"Fertig."}` + "\n"}},
+	})
+	storage = &authpkg.Storage{Cookie: "__client=x", Authorization: "Bearer old", AuthorizationExpiresAt: valid}
+	req = plainRepairRequest()
+	answer, _, ok = askVenice(context.Background(), client, storage, "m", &req)
+	if !ok || answer != "Fertig." || client.streamCalls != 2 || client.refreshes != 1 {
+		t.Fatalf("answer = %q (%t) after %d streams, %d refreshes; want one renewal and a second stream", answer, ok, client.streamCalls, client.refreshes)
+	}
+
+	// A second 401 is final: no endless renewal loop.
+	client = newAuthRoutingClient(scriptedClient{do: []scriptedReply{expired, expired}, stream: []scriptedReply{expired, expired}})
+	storage = &authpkg.Storage{Cookie: "__client=x", Authorization: "Bearer old", AuthorizationExpiresAt: valid}
+	req = plainRepairRequest()
+	if _, _, ok = askVenice(context.Background(), client, storage, "m", &req); ok {
+		t.Fatal("want no answer after repeated 401")
+	}
+	if client.doCalls > 2 || client.streamCalls > 2 {
+		t.Fatalf("calls = %d buffered, %d stream; want at most one renewal each", client.doCalls, client.streamCalls)
+	}
 }
 
 // A refused repair try is logged with its status and body, and a status that
@@ -2004,7 +2101,7 @@ func TestRepairRoundGetsItsOwnShrinks(t *testing.T) {
 	}}
 	req := plainRepairRequest()
 	req.turnRetry = maxTurnRetry
-	answer, ok := askAgain(context.Background(), client, authpkg.Storage{}, "m", req, "", "Weiter.")
+	answer, ok := askAgain(context.Background(), client, &authpkg.Storage{}, "m", req, "", "Weiter.")
 	if !ok || answer != "Fertig." || client.doCalls != 2 {
 		t.Fatalf("answer = %q (%t) after %d requests, want the smaller retry's answer", answer, ok, client.doCalls)
 	}

@@ -157,7 +157,7 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	}
 	content, reasoning, upstreamID, upstreamErr := collectVeniceText(resp.Body)
 	content, errAnswer := repairAnswer(ctx, openReq, content, reasoning, func(ctx context.Context, partial, prompt string) (string, bool) {
-		return askAgain(ctx, req.HTTPClient, *storage, model, openReq, partial, prompt)
+		return askAgain(ctx, req.HTTPClient, storage, model, openReq, partial, prompt)
 	})
 	if errAnswer != nil {
 		errAnswer = emptyAnswerError(errAnswer, upstreamErr)
@@ -223,7 +223,7 @@ func (e *Executor) ExecuteStream(ctx context.Context, req pluginapi.ExecutorRequ
 		return pluginapi.ExecutorStreamResponse{}, errStatus
 	}
 	ask := func(ctx context.Context, partial, prompt string) (string, bool) {
-		return askAgain(ctx, req.HTTPClient, *storage, model, openReq, partial, prompt)
+		return askAgain(ctx, req.HTTPClient, storage, model, openReq, partial, prompt)
 	}
 	return pluginapi.ExecutorStreamResponse{
 		Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -1573,7 +1573,7 @@ func lastRun(text string, block *regexp.Regexp) string {
 // reasoning the client wanted: GLM, made to answer without thinking, writes
 // its call in its own format, which Venice cuts off, and so the repair gave
 // up and the client's turn ended after the announcement.
-func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req openAIRequest, partial, prompt string) (string, bool) {
+func askAgain(ctx context.Context, client pluginapi.HostHTTPClient, storage *authpkg.Storage, model string, req openAIRequest, partial, prompt string) (string, bool) {
 	retry := req
 	// The main turn's shrinks were for a different last message; a repair
 	// round gets its own tries at smaller parts.
@@ -1660,23 +1660,34 @@ func waitBeforeRetry(ctx context.Context, try int) bool {
 // asks. Every failure is logged with its reason, since the repair log showed
 // only "ok=false" and hid why Venice sent nothing. It reports false when
 // Venice sends no answer.
-func askVenice(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req *openAIRequest) (string, string, bool) {
+func askVenice(ctx context.Context, client pluginapi.HostHTTPClient, storage *authpkg.Storage, model string, req *openAIRequest) (string, string, bool) {
 	transient := 0
+	reauthed := false
 	for {
 		body, errBody := buildVeniceBody(*req, model)
 		if errBody != nil {
 			logRepair("ask failed: build: %v", errBody)
 			return "", "", false
 		}
+		freshRepairAuth(ctx, client, storage, false)
 		resp, errDo := requireClient(client).Do(ctx, pluginapi.HTTPRequest{
 			Method:  http.MethodPost,
 			URL:     chatURL,
-			Headers: veniceHeaders(storage, false),
+			Headers: veniceHeaders(storageValue(storage), false),
 			Body:    body,
 		})
 		if errDo != nil && ctx.Err() != nil {
 			logRepair("ask stopped: %v", ctx.Err())
 			return "", "", false
+		}
+		// Venice refuses an expired Clerk token with 401; one try with a
+		// token fetched right now usually goes through.
+		if errDo == nil && resp.StatusCode == http.StatusUnauthorized && !reauthed {
+			reauthed = true
+			logRepair("ask failed: status=401 head=%q, renewing auth", logSnippet(string(resp.Body), repairLogSnippet*2, false))
+			if freshRepairAuth(ctx, client, storage, true) {
+				continue
+			}
 		}
 		var reason string
 		var failure []byte
@@ -1720,26 +1731,34 @@ func askVenice(ctx context.Context, client pluginapi.HostHTTPClient, storage aut
 // streamAnswer asks Venice as a stream, the way a main turn asks, after the
 // buffered tries brought nothing. The body is built anew, so the request gets
 // its own request id.
-func streamAnswer(ctx context.Context, client pluginapi.HostHTTPClient, storage authpkg.Storage, model string, req openAIRequest) (string, string, bool) {
+func streamAnswer(ctx context.Context, client pluginapi.HostHTTPClient, storage *authpkg.Storage, model string, req openAIRequest) (string, string, bool) {
 	body, errBody := buildVeniceBody(req, model)
 	if errBody != nil {
 		logRepair("stream failed: build: %v", errBody)
 		return "", "", false
 	}
-	resp, errDo := requireClient(client).DoStream(ctx, pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     chatURL,
-		Headers: veniceHeaders(storage, true),
-		Body:    body,
-	})
-	if errDo != nil {
-		logRepair("stream failed: error=%q", logSnippet(errDo.Error(), repairLogSnippet*2, false))
-		return "", "", false
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	var resp pluginapi.HTTPStreamResponse
+	for reauthed := false; ; reauthed = true {
+		freshRepairAuth(ctx, client, storage, false)
+		var errDo error
+		resp, errDo = requireClient(client).DoStream(ctx, pluginapi.HTTPRequest{
+			Method:  http.MethodPost,
+			URL:     chatURL,
+			Headers: veniceHeaders(storageValue(storage), true),
+			Body:    body,
+		})
+		if errDo != nil {
+			logRepair("stream failed: error=%q", logSnippet(errDo.Error(), repairLogSnippet*2, false))
+			return "", "", false
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			break
+		}
 		failure := readStreamErrorBody(ctx, resp.Chunks)
 		logRepair("stream failed: status=%d body=%d head=%q", resp.StatusCode, len(failure), logSnippet(string(failure), repairLogSnippet*2, false))
-		return "", "", false
+		if resp.StatusCode != http.StatusUnauthorized || reauthed || !freshRepairAuth(ctx, client, storage, true) {
+			return "", "", false
+		}
 	}
 	joined, errRead := readWholeStream(ctx, resp.Chunks)
 	if errRead != nil {
@@ -1753,6 +1772,38 @@ func streamAnswer(ctx context.Context, client pluginapi.HostHTTPClient, storage 
 	}
 	logRepair("stream answered content=%d reasoning=%d", len(content), len(reasoning))
 	return content, reasoning, true
+}
+
+// freshRepairAuth renews the Clerk token before a repair request when it runs
+// out soon, or always when force is set after a 401. Clerk tokens live about a
+// minute and a repair comes after the whole main answer, so the token from the
+// start of the request had often expired and Venice refused every repair try
+// with "Expired Clerk session". It reports whether the storage holds a token
+// worth sending; without a login cookie there is nothing to renew.
+func freshRepairAuth(ctx context.Context, client pluginapi.HostHTTPClient, storage *authpkg.Storage, force bool) bool {
+	if storage == nil || strings.TrimSpace(storage.Cookie) == "" {
+		return false
+	}
+	if !force && !authpkg.ShouldRefreshStorage(*storage, time.Now()) {
+		return true
+	}
+	if force {
+		storage.AuthorizationExpiresAt = ""
+	}
+	if errRefresh := authpkg.RefreshStorage(ctx, requireClient(client), storage); errRefresh != nil {
+		logRepair("auth refresh failed: %q", logSnippet(errRefresh.Error(), repairLogSnippet*2, false))
+		return false
+	}
+	logRepair("auth refreshed expires=%s", storage.AuthorizationExpiresAt)
+	return true
+}
+
+// storageValue reads the storage behind p, or an empty one when p is nil.
+func storageValue(p *authpkg.Storage) authpkg.Storage {
+	if p == nil {
+		return authpkg.Storage{}
+	}
+	return *p
 }
 
 // readWholeStream joins every chunk of a stream. It stops with an error when
