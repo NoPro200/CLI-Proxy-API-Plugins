@@ -350,6 +350,8 @@ func TestNeedsToolRepair(t *testing.T) {
 	tools := openAIRequest{Tools: []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"list_files"}}`)}}
 	none := tools
 	none.ToolChoice = "none"
+	textOnly := tools
+	textOnly.Messages = []openAIMessage{{Role: "user", Content: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."}}
 	cases := []struct {
 		name    string
 		req     openAIRequest
@@ -369,7 +371,11 @@ func TestNeedsToolRepair(t *testing.T) {
 		{"deepseek dsml call", tools, deepseekDSMLCall, false},
 		// A cut-off DSML call cannot be parsed, so it gets the repair round.
 		{"cut deepseek dsml call", tools, "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search_tools\">", true},
-		{"prose mentioning a tool", tools, "Ich rufe gleich list_files mit arguments auf.", false},
+		// An announced step without its call did nothing; it gets the repair round.
+		{"announced call", tools, "Ich rufe gleich list_files mit arguments auf.", true},
+		{"prose about a tool", tools, "Die Funktion list_files liefert alle Dateien.", false},
+		// Compaction asks for text only; its announcements stay text.
+		{"announcement in a text-only turn", textOnly, "Ich lese jetzt die Datei.", false},
 		{"no tools", openAIRequest{}, "", false},
 		{"tool_choice none", none, "", false},
 	}
@@ -377,6 +383,80 @@ func TestNeedsToolRepair(t *testing.T) {
 		if got := needsToolRepair(tc.req, tc.content); got != tc.want {
 			t.Errorf("%s: needsToolRepair = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// synctuneAnnouncement ended a GLM 5.3 turn in Claude Code: it announced the
+// files to read, wrote no call, and the client took the turn as done.
+const synctuneAnnouncement = "Ich lese jetzt die Kernmodule der Resolver-Kette, damit librespot sich sauber vor yt-dlp einfügt: state.rs (Audio-Auflösung), stream.rs, spotify.rs, downloads.rs und model.rs."
+
+func TestEndsWithAnnouncement(t *testing.T) {
+	cases := []struct {
+		content string
+		want    bool
+	}{
+		{synctuneAnnouncement, true},
+		{"Die Queue lädt jetzt aus dem Verlauf, und der Fehler beim Start ist behoben. Als Nächstes kommt der Spotify-Provider.\n\n" + synctuneAnnouncement, true},
+		{"Let me read the file.", true},
+		{"I'll now check the config.", true},
+		{"Jetzt schaue ich mir state.rs an.", true},
+		{"Perfekt! Ich lese jetzt stream.rs.", true},
+		{"Gerne, ich lese jetzt stream.rs.", true},
+		{"Ich prüfe jetzt diese Dateien:\n- a.rs\n- b.rs", true},
+		{"Ich werde jetzt die Datei lesen.", true},
+		{"**Ich baue den Provider jetzt ein.**", true},
+		{"Ich empfehle Variante B.", false},
+		{"Ich habe jetzt alles erledigt.", false},
+		{"Let me know if you need anything else.", false},
+		{"Soll ich die Datei jetzt lesen?", false},
+		{"Wenn du willst, lese ich die Datei.", false},
+		{"Ich lese die Datei nicht.", false},
+		{"Ich werde das im Hinterkopf behalten.", false},
+		{"Fertig, die Datei ist angelegt.", false},
+		{"So startest du den Server:\n```\nich lese jetzt die datei.\n```", false},
+	}
+	for _, tc := range cases {
+		if got := endsWithAnnouncement(tc.content); got != tc.want {
+			t.Errorf("endsWithAnnouncement(%q) = %v, want %v", tc.content, got, tc.want)
+		}
+	}
+}
+
+// An announced step keeps its text and gets the call behind it; the follow-up
+// prompt, which names the step, goes first.
+func TestAnnouncedStepGetsItsCall(t *testing.T) {
+	req := openAIRequest{Tools: []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"list_files"}}`)}}
+	call := `{"tool_calls":[{"name":"list_files","arguments":{}}]}`
+	var prompts []string
+	ask := func(_ context.Context, _ string, prompt string) (string, bool) {
+		prompts = append(prompts, prompt)
+		return call, true
+	}
+	content, err := repairAnswer(context.Background(), req, synctuneAnnouncement, "", ask)
+	calls, ok := toolCallsFor(req, content)
+	if err != nil || !ok || len(calls) != 1 || !strings.HasPrefix(content, synctuneAnnouncement) {
+		t.Fatalf("content = %q (%v), want the announcement followed by its call", content, err)
+	}
+	if lead := proseBeforeToolCall(content); !strings.Contains(lead, "Kernmodule") {
+		t.Errorf("lead = %q, want the announcement kept", lead)
+	}
+	if len(prompts) != 1 || !strings.HasPrefix(prompts[0], toolRepairFollowUpPrompt) {
+		t.Errorf("prompts = %q, want the follow-up prompt first", prompts)
+	}
+
+	// Without a call in either round the announcement stays the answer.
+	rounds := 0
+	lost := func(context.Context, string, string) (string, bool) { rounds++; return "Mache ich.", true }
+	content, err = repairAnswer(context.Background(), req, synctuneAnnouncement, "", lost)
+	if err != nil || content != synctuneAnnouncement || rounds != 2 {
+		t.Errorf("content = %q, rounds = %d (%v), want the announcement after two rounds", content, rounds, err)
+	}
+
+	// A call that is only in the reasoning is taken without a round.
+	rounds = 0
+	content, err = repairAnswer(context.Background(), req, synctuneAnnouncement, call, lost)
+	if _, ok := toolCallsFor(req, content); err != nil || !ok || rounds != 0 || !strings.Contains(content, "Kernmodule") {
+		t.Errorf("content = %q, rounds = %d (%v), want the reasoning's call behind the announcement", content, rounds, err)
 	}
 }
 
@@ -1130,7 +1210,7 @@ func TestContinuationPointsToTheEarlierRequest(t *testing.T) {
 	req := shellTools()
 	req.Messages = []openAIMessage{summary, request, call, result, weiter}
 	note := currentRequestNote(req)
-	for _, want := range []string{`wrote "weiter" to go on`, "Baue librespot als Audioquelle ein.", "made 1 tool call", "do not override this request"} {
+	for _, want := range []string{`wrote "weiter" to go on`, "Baue librespot als Audioquelle ein.", "made 1 tool call", "do not override this request", strings.TrimSpace(summaryExtensionNote)} {
 		if !strings.Contains(note, want) {
 			t.Errorf("note lacks %q:\n%s", want, note)
 		}
@@ -1239,6 +1319,7 @@ func TestPluginTextsHoldNoVeniceCutMarker(t *testing.T) {
 		"repair prompt":     toolRepairPrompt,
 		"follow-up prompt":  toolRepairFollowUpPrompt,
 		"final prompt":      finalAnswerPrompt,
+		"extension note":    summaryExtensionNote,
 	}
 	for name, text := range texts {
 		for _, marker := range veniceCutMarkers {
@@ -1296,7 +1377,10 @@ func TestRepairRoundDeliversATextAnswer(t *testing.T) {
 	}
 	// A short announcement is still no answer; both rounds run, then the error.
 	rounds = 0
-	short := func(context.Context, string, string) (string, bool) { rounds++; return "Ich lese jetzt die Datei.", true }
+	short := func(context.Context, string, string) (string, bool) {
+		rounds++
+		return "Ich lese jetzt die Datei.", true
+	}
 	if _, err := repairAnswer(context.Background(), claudeCodeTools, looped, "", short); err == nil || rounds != 2 {
 		t.Fatalf("a short announcement passed as the answer (rounds = %d, err = %v)", rounds, err)
 	}

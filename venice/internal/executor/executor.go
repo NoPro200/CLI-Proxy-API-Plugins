@@ -329,9 +329,9 @@ func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) 
 		"topP":                         topP,
 		// Clients with tools search themselves; Venice's own search would fill the
 		// context with results and put citation marks into the tool calls.
-		"webEnabled":                   !toolsEnabled(openReq),
-		"webScrapeEnabled":             false,
-		"xSearchEnabled":               false,
+		"webEnabled":       !toolsEnabled(openReq),
+		"webScrapeEnabled": false,
+		"xSearchEnabled":   false,
 	}
 	return json.Marshal(payload)
 }
@@ -995,9 +995,15 @@ func currentRequestNote(req openAIRequest) string {
 	}
 	if summarized {
 		note += " The conversation summary's pending tasks and its instruction to pick up the last task are older; they do not override this request."
+		note += summaryExtensionNote
 	}
 	return note + ")"
 }
+
+// summaryExtensionNote keeps a new request after compaction from being read as
+// a fix: GLM took a feature request for a correction of the summary's finished
+// work.
+const summaryExtensionNote = " If the request asks for something new, build it as a new feature or an extension of the existing work, not as a correction of what was done before."
 
 // toolsEnabled reports whether the model may call tools in this reply. With
 // tool_choice "none" the tools are only listed, and a call would be lost.
@@ -1051,8 +1057,17 @@ func aggregateOpenAIResponse(body []byte, model string, req openAIRequest) []byt
 	return openAICompletion(content, reasoning, upstreamID, model, req)
 }
 
-// needsToolRepair spots tool-enabled answers that Venice cut off at a native
-// <tool_call>: nothing at all, or only a lead-in ending in a colon.
+// cutToolCall spots an answer that Venice cut off at a native <tool_call>:
+// nothing at all, a lead-in ending in a colon, or a call it could not read.
+func cutToolCall(content string) bool {
+	text := strings.TrimRight(strings.TrimSpace(content), "*_ ")
+	return text == "" || strings.HasSuffix(text, ":") || looksLikeToolCallAttempt(text)
+}
+
+// needsToolRepair spots tool-enabled answers without the tool call they need:
+// a call Venice cut off, or an answer that ends by announcing a step ("Ich lese
+// jetzt state.rs.") but calls nothing. GLM did that in long chats, and Claude
+// Code ended the turn right after the announcement.
 func needsToolRepair(req openAIRequest, content string) bool {
 	if !toolsEnabled(req) {
 		return false
@@ -1060,8 +1075,191 @@ func needsToolRepair(req openAIRequest, content string) bool {
 	if _, ok := toolCallsFor(req, content); ok {
 		return false
 	}
-	text := strings.TrimRight(strings.TrimSpace(content), "*_ ")
-	return text == "" || strings.HasSuffix(text, ":") || looksLikeToolCallAttempt(text)
+	return cutToolCall(content) || (endsWithAnnouncement(content) && !textOnlyRequest(req))
+}
+
+// textOnlyRequest spots a request that forbids tool calls in its text although
+// it lists tools, such as Claude Code's compaction request.
+func textOnlyRequest(req openAIRequest) bool {
+	_, last := latestUserRequest(req.Messages)
+	return strings.Contains(last, "Do NOT call any tools") || strings.Contains(last, "TEXT ONLY")
+}
+
+// announceMaxRunes bounds the sentence endsWithAnnouncement reads; a longer one
+// is an explanation, not an announced step.
+const announceMaxRunes = 300
+
+var (
+	announceListItem      = regexp.MustCompile(`^(?:[-*•]|\d+[.)])\s`)
+	announceNumbering     = regexp.MustCompile(`^\d+[.)]\s+`)
+	announceSentenceStart = regexp.MustCompile(`[.!?]\s+(\p{Lu})`)
+	announceLead          = regexp.MustCompile(`^(?:(?:so|ok|okay|gut|sehr gut|super|perfekt|prima|top|genau|klar|alles klar|verstanden|alright|all right|great|good|sure|understood|got it|now|next|first|then|and|und|also|dann|jetzt|nun|gerne|gern)[,:!.–—-]*\s+)+`)
+	announcePhrase        = regexp.MustCompile(`^(?:ich werde|lass mich|lass uns|lasst uns)(?:[\s,.!:;]|$)`)
+	announceGermanVerb    = regexp.MustCompile(`^ich (\p{L}+)`)
+	announceEnglish       = regexp.MustCompile(`^(?:i'll|i will|i'm going to|i am going to|i'm gonna|let me|let's|let us)(?: (?:now|next|first|then|quickly|also|just|go ahead and))? (\p{L}+)`)
+	announceMarkerFirst   = regexp.MustCompile(`^(?:jetzt|nun|als nächstes|zuerst|zunächst|als erstes|danach|anschließend|dann|im nächsten schritt|gleich) (\p{L}+) ich(?:[\s,.!:;]|$)`)
+	announceTimeAfter     = regexp.MustCompile(`^ich (\p{L}+)(?: \p{L}+){0,2} (?:jetzt|nun|als nächstes|gleich|zuerst|zunächst|erstmal|erst mal|erst einmal|direkt|sofort|noch|kurz|mal|als erstes)(?:[\s,.!:;]|$)`)
+	announceNegation      = regexp.MustCompile(`(?:^|[\s,.!:;])(?:nicht|nichts|kein|keine|keinen|keinem|keiner|nie|niemals|nirgends|not|never|nothing|nowhere)(?:[\s,.!:;]|$)|n't`)
+	announceOffer         = regexp.MustCompile(`(?:^|[\s,.!:;])(?:wenn du|wenn ihr|wenn sie|falls|sobald du|soll ich|möchtest du|willst du|könntest du|kannst du|solltest du|if you|would you|when you|once you|should i|want me|you could|you can|you should|you might)(?:[\s,.!:;]|$)`)
+)
+
+// germanActionVerbs are first-person verbs of a step a tool carries out.
+var germanActionVerbs = wordSet(`lese les schaue schau gucke guck prüfe überprüfe öffne suche durchsuche
+	durchforste untersuche analysiere starte beginne fange teste baue erstelle erzeuge generiere lege passe
+	ändere schreibe schreib implementiere rufe führe hole lade checke check kontrolliere verifiziere ergänze
+	füge entferne lösche ersetze korrigiere behebe fixe aktualisiere installiere kompiliere wende mache mach
+	kümmere setze richte refaktoriere verschiebe benenne kopiere erweitere binde integriere fahre probiere
+	versuche sammle committe pushe speichere spiele räume bereinige bearbeite überarbeite arbeite bereite`)
+
+// englishActionVerbs are verbs of a step a tool carries out, after "Let me" or "I'll".
+var englishActionVerbs = wordSet(`read check look open run search grep inspect examine create write update
+	edit modify change fix apply start begin implement add test build compile install list verify explore
+	scan review analyze analyse take dig fetch load call execute launch patch refactor replace remove delete
+	rename move set configure investigate find grab pull try continue proceed view`)
+
+// announceVetoVerbs open first-person sentences that state, think, wait or ask
+// rather than announce a step.
+var announceVetoVerbs = wordSet(`habe hab hatte hätte bin war wäre kann konnte könnte muss musste müsste
+	soll sollte darf durfte dürfte will wollte möchte würde weiß denke glaube hoffe meine finde sehe verstehe
+	empfehle brauche bräuchte warte frage fasse erkläre zeige gebe melde bedanke danke freue stimme lasse
+	belasse höre stoppe beende schließe`)
+
+// germanInfinitiveExtras are infinitives of steps whose stem is no listed verb.
+var germanInfinitiveExtras = wordSet(`ansehen nachsehen durchsehen vornehmen angehen durchgehen sammeln`)
+
+// germanSeparablePrefixes lead infinitives such as "anschauen" or "durchlesen".
+var germanSeparablePrefixes = strings.Fields(`an auf aus ein nach durch um ab zu vor rein rüber her hin hinzu
+	mit weg fest weiter los zusammen heraus raus`)
+
+var germanPastForms = wordSet(`war las sah ging fand lief kam rief nahm gab hielt schrieb blieb stand fing`)
+
+func wordSet(words string) map[string]bool {
+	set := map[string]bool{}
+	for _, word := range strings.Fields(words) {
+		set[word] = true
+	}
+	return set
+}
+
+// endsWithAnnouncement spots an answer whose last sentence announces a step a
+// tool carries out, such as "Ich lese jetzt state.rs und stream.rs." or "Let me
+// check the config.", rather than finishing, asking or offering.
+func endsWithAnnouncement(content string) bool {
+	sentence := lastSentence(content)
+	if sentence == "" || utf8.RuneCountInString(sentence) > announceMaxRunes || strings.HasSuffix(sentence, "?") {
+		return false
+	}
+	s := strings.ReplaceAll(strings.ToLower(sentence), "’", "'")
+	s = strings.Join(strings.Fields(s), " ")
+	if announceNegation.MatchString(s) || announceOffer.MatchString(s) {
+		return false
+	}
+	// "Plan: ich lese jetzt X" announces behind a label.
+	parts := strings.Split(s, ": ")
+	for k := range parts {
+		candidate := strings.TrimRight(strings.Join(parts[k:], ": "), ":. ")
+		if announces(candidate) || announces(announceLead.ReplaceAllString(candidate, "")) {
+			return true
+		}
+	}
+	return false
+}
+
+// announces reads one lower-cased sentence as an announced step.
+func announces(s string) bool {
+	if announcePhrase.MatchString(s) {
+		rest := strings.Fields(announcePhrase.ReplaceAllString(s, ""))
+		for _, word := range rest {
+			if germanActionInfinitive(strings.TrimFunc(word, func(r rune) bool { return !unicode.IsLetter(r) })) {
+				return true
+			}
+		}
+	}
+	if m := announceGermanVerb.FindStringSubmatch(s); m != nil && germanActionVerbs[m[1]] {
+		return true
+	}
+	if m := announceEnglish.FindStringSubmatch(s); m != nil && englishActionVerbs[m[1]] {
+		return true
+	}
+	for _, pattern := range []*regexp.Regexp{announceMarkerFirst, announceTimeAfter} {
+		if m := pattern.FindStringSubmatch(s); m != nil {
+			verb := m[1]
+			if germanActionVerbs[verb] || (!announceVetoVerbs[verb] && !pastTense(verb)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// germanActionInfinitive spots the infinitive of an action verb, also with a
+// separable prefix: "lesen", "anschauen", "durchsuchen", "ändern".
+func germanActionInfinitive(word string) bool {
+	if germanInfinitiveExtras[word] {
+		return true
+	}
+	if !strings.HasSuffix(word, "n") {
+		return false
+	}
+	stem := strings.TrimSuffix(word, "n")
+	known := func(stem string) bool {
+		return germanActionVerbs[stem] || germanActionVerbs[stem+"e"]
+	}
+	if known(stem) {
+		return true
+	}
+	for _, prefix := range germanSeparablePrefixes {
+		if rest := strings.TrimPrefix(stem, prefix); rest != stem && utf8.RuneCountInString(rest) > 2 && known(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// pastTense spots a first-person past form ("prüfte", "las"), which reports a
+// step instead of announcing one.
+func pastTense(verb string) bool {
+	return strings.HasSuffix(verb, "te") || germanPastForms[verb]
+}
+
+// lastSentence returns the answer's last sentence, or the lead-in of a closing
+// list ("Ich prüfe jetzt diese Dateien:" before "- a.rs"). An answer that ends
+// in quoted code yields nothing.
+func lastSentence(content string) string {
+	lines := strings.Split(content, "\n")
+	masked := strings.Split(maskQuotedCode(content), "\n")
+	last := len(lines) - 1
+	for last >= 0 && strings.TrimSpace(lines[last]) == "" {
+		last--
+	}
+	if last < 0 {
+		return ""
+	}
+	line := strings.TrimSpace(lines[last])
+	if strings.HasPrefix(line, "```") || (len(masked) == len(lines) && strings.TrimSpace(masked[last]) == "") {
+		return ""
+	}
+	if announceListItem.MatchString(line) {
+		i := last
+		for i >= 0 && (strings.TrimSpace(lines[i]) == "" || announceListItem.MatchString(strings.TrimSpace(lines[i]))) {
+			i--
+		}
+		if i < 0 {
+			return ""
+		}
+		lead := strings.TrimRight(strings.TrimSpace(lines[i]), "*_ ")
+		if !strings.HasSuffix(lead, ":") {
+			return ""
+		}
+		line = strings.TrimSuffix(lead, ":")
+	}
+	line = strings.TrimLeft(line, "#>-*•_ ")
+	line = announceNumbering.ReplaceAllString(line, "")
+	line = strings.TrimRight(line, "*_ ")
+	if locs := announceSentenceStart.FindAllStringSubmatchIndex(line, -1); len(locs) > 0 {
+		line = line[locs[len(locs)-1][2]:]
+	}
+	return strings.TrimSpace(line)
 }
 
 // looksLikeToolCallAttempt spots a tool call the model emitted as text that
@@ -1109,14 +1307,31 @@ func needsFinalAnswer(req openAIRequest, content string) bool {
 }
 
 // repairAnswer gives an unusable answer one more round with Venice: a tool call
-// it cut off is asked for again, and a tool call in a final-answer turn is
-// replaced by a plain answer. Without a better answer the original stays.
-// A tool call it finds only in the reasoning counts as the answer's call. An
-// answer that stays empty where a reply is due is an error, never a silent end.
+// it cut off is asked for again, an announced step without a call gets its call
+// added, and a tool call in a final-answer turn is replaced by a plain answer.
+// Without a better answer the original stays. A tool call it finds only in the
+// reasoning counts as the answer's call. An answer that stays empty where a
+// reply is due is an error, never a silent end.
 func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning string, ask func(context.Context, string, string) (string, bool)) (string, error) {
 	content = withReasoningCall(req, content, reasoning)
 	switch {
 	case ask == nil:
+	case needsToolRepair(req, content) && !cutToolCall(content):
+		// An answer that only announced its step keeps its text; the call the
+		// step needs is added behind it.
+		for _, prompt := range []string{toolRepairFollowUpPrompt, toolRepairPrompt} {
+			again, ok := ask(ctx, content, withRepairPlan(prompt, reasoning))
+			if !ok {
+				continue
+			}
+			if calls, parsed := toolCallsFor(req, again); parsed {
+				joined := strings.TrimSpace(content + "\n\n" + formatAssistantToolCalls(calls))
+				if _, fine := toolCallsFor(req, joined); fine {
+					return joined, nil
+				}
+				return again, nil
+			}
+		}
 	case needsToolRepair(req, content):
 		// The second round names the announced step; in long chats a model
 		// often needs that nudge before it writes the call.
@@ -1136,8 +1351,9 @@ func repairAnswer(ctx context.Context, req openAIRequest, content, reasoning str
 		return "", errEmptyAnswer
 	}
 	// A lead-in or an unreadable call still left after the repair rounds is no
-	// answer: sent as one, it ends the client's turn right after "...:".
-	if ask != nil && needsToolRepair(req, content) {
+	// answer: sent as one, it ends the client's turn right after "...:". An
+	// announcement still reads as text, so it stays.
+	if ask != nil && cutToolCall(content) && needsToolRepair(req, content) {
 		return "", errCutToolCall
 	}
 	return content, nil
@@ -1151,7 +1367,8 @@ const answerTextMinRunes = 300
 // tool: a question to the user or a longer reply. DeepSeek, asked for its lost
 // call, explained what it would not build and asked which variant to build;
 // throwing that away for a call that never came ended the turn in an error. A
-// short line such as "Ich lese jetzt die Datei." stays an announcement.
+// line such as "Ich lese jetzt die Datei." announces a step and still needs
+// its call.
 func answersInText(req openAIRequest, text string) bool {
 	text = strings.TrimSpace(text)
 	if text == "" || needsToolRepair(req, text) {
