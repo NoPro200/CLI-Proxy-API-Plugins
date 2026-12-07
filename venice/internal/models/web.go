@@ -22,6 +22,7 @@ type webIndex struct {
 	ids       map[string]map[string]string // kind -> API model id -> web id
 	reasoning map[string]ReasoningMode     // web id of a text model -> its reasoning switches
 	limited   map[string]bool              // web id of a text model -> runs with a small context
+	vision    map[string]bool              // web id of a text model -> takes images, when the list says
 }
 
 // ReasoningMode is how the Venice web app runs reasoning for a text model.
@@ -42,6 +43,7 @@ type webModel struct {
 	ForceDisableReasoning     bool     `json:"forceDisableReasoning"`
 	ForwardEncryptedReasoning bool     `json:"forwardEncryptedReasoning"`
 	LargeContextChatEligible  bool     `json:"largeContextChatEligible"`
+	SupportsMultiModal        *bool    `json:"supportsMultiModal"`
 	Capabilities              struct {
 		Private bool `json:"private"`
 	} `json:"capabilities"`
@@ -89,6 +91,18 @@ func Reasoning(webID string) (ReasoningMode, bool) {
 func LimitedContext(webID string) bool {
 	index := webIDs.Load()
 	return index != nil && index.limited[webID]
+}
+
+// Vision reports whether a text model takes images, by its web id: the web
+// app offers image attachments for models with supportsMultiModal. known is
+// false until a web model list arrived or when it does not say.
+func Vision(webID string) (supported, known bool) {
+	index := webIDs.Load()
+	if index == nil {
+		return false, false
+	}
+	supported, known = index.vision[webID]
+	return supported, known
 }
 
 // WebIndexLoaded reports whether a web model list arrived.
@@ -153,7 +167,7 @@ func indexWebModels(body []byte) *webIndex {
 	if json.Unmarshal(body, &catalog) != nil {
 		return nil
 	}
-	index := &webIndex{ids: make(map[string]map[string]string), reasoning: make(map[string]ReasoningMode), limited: make(map[string]bool)}
+	index := &webIndex{ids: make(map[string]map[string]string), reasoning: make(map[string]ReasoningMode), limited: make(map[string]bool), vision: make(map[string]bool)}
 	for kind, group := range map[string]webModelGroup{TextKind: catalog.Text, ImageKind: catalog.Image, EditKind: catalog.Inpaint} {
 		usable := make([]webModel, 0, len(group.Models))
 		for _, model := range group.Models {
@@ -184,6 +198,9 @@ func indexWebModels(body []byte) *webIndex {
 				}
 				if model.Capabilities.Private && !model.LargeContextChatEligible {
 					index.limited[model.ID] = true
+				}
+				if model.SupportsMultiModal != nil {
+					index.vision[model.ID] = *model.SupportsMultiModal
 				}
 			}
 		}

@@ -211,3 +211,19 @@ func TestEnsureWebIDsFetchesTheWebList(t *testing.T) {
 		t.Fatalf("a loaded web model list was fetched again: %d requests", calls)
 	}
 }
+
+func TestVisionFollowsSupportsMultiModal(t *testing.T) {
+	t.Cleanup(func() { webIDs.Store(nil) })
+	if _, known := Vision("deepseek-v4-1-flash-uncensored"); known {
+		t.Fatal("vision is unknown before a web model list arrived")
+	}
+	webIDs.Store(indexWebModels([]byte(`{"text":{"models":[
+		{"id":"seeing","supportsMultiModal":true},
+		{"id":"blind","supportsMultiModal":false},
+		{"id":"silent"}]}}`)))
+	for id, want := range map[string][2]bool{"seeing": {true, true}, "blind": {false, true}, "silent": {false, false}, "unknown": {false, false}} {
+		if supported, known := Vision(id); supported != want[0] || known != want[1] {
+			t.Errorf("Vision(%s) = %v, %v; want %v, %v", id, supported, known, want[0], want[1])
+		}
+	}
+}

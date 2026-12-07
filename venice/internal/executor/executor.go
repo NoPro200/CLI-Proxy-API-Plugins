@@ -47,6 +47,8 @@ type openAIRequest struct {
 	// limitedContext marks a model whose context Venice cuts (see
 	// models.LimitedContext); its tool list is sent in a compact form.
 	limitedContext bool
+	// images are the chat images, read once instead of on every rebuild.
+	images *chatImages
 }
 
 type openAIMessage struct {
@@ -303,6 +305,7 @@ func buildVeniceRequest(req pluginapi.ExecutorRequest) (openAIRequest, []byte, s
 	}
 	model := firstNonEmpty(req.Model, openReq.Model, "zai-org-glm-5.2")
 	veniceModel := toVeniceWebModelID(model)
+	openReq.images = collectChatImages(openReq.Messages)
 	raw, errMarshal := buildVeniceBody(openReq, veniceModel)
 	return openReq, raw, veniceModel, errMarshal
 }
@@ -319,6 +322,10 @@ func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) 
 	mode, known := models.Reasoning(veniceModel)
 	reasoning, prefix := reasoningFor(openReq, mode, known)
 	prompt = prefixLastUserMessage(prompt, prefix)
+	images := openReq.images
+	if images == nil {
+		images = collectChatImages(openReq.Messages)
+	}
 	temperature := openReq.Temperature
 	if temperature == nil {
 		temperature = 0.6
@@ -335,7 +342,7 @@ func buildVeniceBody(openReq openAIRequest, veniceModel string) ([]byte, error) 
 		"includeVeniceSystemPrompt":    false,
 		"isCharacter":                  false,
 		"modelId":                      veniceModel,
-		"prompt":                       prompt,
+		"prompt":                       venicePrompt(prompt, images, veniceModel),
 		"reasoning":                    reasoning,
 		"requestId":                    randomID(),
 		"simpleMode":                   false,
@@ -355,6 +362,7 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 	systemParts := make([]string, 0)
 	prompt := make([]map[string]string, 0, len(req.Messages))
 	calls := toolCallsByID(req.Messages)
+	imageEntry := -1
 	for _, message := range req.Messages {
 		content := normalizeContent(message.Content)
 		if message.Role == "system" {
@@ -369,7 +377,8 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 		if len(message.ToolCalls) > 0 {
 			content = strings.TrimSpace(content + "\n\n" + formatAssistantToolCalls(message.ToolCalls))
 		}
-		if content == "" {
+		hasImages := len(imageRefs(message.Content)) > 0
+		if content == "" && !hasImages {
 			continue
 		}
 		role := message.Role
@@ -382,10 +391,22 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 		// system reminder after the user's request dropped the request. So
 		// messages in a row are sent as one.
 		if last := len(prompt) - 1; last >= 0 && prompt[last]["role"] == role {
-			prompt[last]["content"] += "\n\n" + content
+			if content != "" {
+				prompt[last]["content"] += "\n\n" + content
+			}
+			if hasImages {
+				imageEntry = last
+			}
 			continue
 		}
 		prompt = append(prompt, map[string]string{"role": role, "content": content})
+		if hasImages {
+			imageEntry = len(prompt) - 1
+		}
+	}
+	// The newest message with images carries them, as in the web app.
+	if imageEntry >= 0 {
+		prompt[imageEntry][imagePathKey] = ""
 	}
 	if instructions := toolInstructions(req); instructions != "" {
 		systemParts = append(systemParts, instructions)
