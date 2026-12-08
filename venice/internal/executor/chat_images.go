@@ -20,12 +20,8 @@ const (
 	maxChatImageBytes = 3670016
 )
 
-// imagePathKey marks, in a prompt message, the message the chat images belong
-// to; venicePrompt turns it into the list the web app sends there.
-const imagePathKey = "imagePath"
-
 // chatImages are the images of the newest message that has any, ready to send.
-// The web app sends only those: images of older messages stay behind.
+// Like the web app, only those go: images of older messages stay behind.
 type chatImages struct {
 	attached int      // images in that message
 	urls     []string // data: URLs within the web app's limits
@@ -133,30 +129,23 @@ func fitChatImage(upload imageUpload) (imageUpload, error) {
 	return imageUpload{}, fmt.Errorf("it could not be shrunk to 3.5 MB")
 }
 
-// venicePrompt is the prompt as Venice gets it: the chat images go as
-// imagePath on the message that had them, or on the last user message when
-// fitting the context cut or dropped that one. A model the web list marks as
-// without vision gets a note instead, so it does not guess.
+// venicePrompt is the prompt as Venice gets it: the chat images go as imagePath
+// on the last user message. Venice reads imagePath only there: probed, an image
+// on the user's request with a tool round after it (OpenWebUI's memory recall
+// adds one to every turn) went unseen, and the model asked a sub-agent to look;
+// on the last user message the same image was described. A model the web list
+// marks as without vision gets a note instead, so it does not guess.
 func venicePrompt(prompt []map[string]string, images *chatImages, model string) any {
 	if images == nil || images.attached == 0 {
-		for _, message := range prompt {
-			delete(message, imagePathKey)
-		}
 		return prompt
 	}
 	out := make([]map[string]any, len(prompt))
-	target, lastUser := -1, -1
+	target := -1
 	for i, message := range prompt {
 		out[i] = map[string]any{"role": message["role"], "content": message["content"]}
-		if _, marked := message[imagePathKey]; marked {
+		if message["role"] == "user" {
 			target = i
 		}
-		if message["role"] == "user" {
-			lastUser = i
-		}
-	}
-	if target < 0 {
-		target = lastUser
 	}
 	if target < 0 {
 		return out
@@ -167,7 +156,7 @@ func venicePrompt(prompt []map[string]string, images *chatImages, model string) 
 		notes = []string{fmt.Sprintf("The user attached %d image(s), but this model cannot see images; say so instead of guessing what they show.", images.attached)}
 	}
 	if len(urls) > 0 {
-		out[target][imagePathKey] = urls
+		out[target]["imagePath"] = urls
 	}
 	if repairLog != nil {
 		fmt.Fprintf(repairLog, "venice images: model=%s attached=%d sent=%d notes=%d\n", model, images.attached, len(urls), len(notes))

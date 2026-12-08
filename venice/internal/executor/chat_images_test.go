@@ -68,7 +68,7 @@ func withVision(t *testing.T, supported, known bool) {
 	t.Cleanup(func() { visionOf = saved })
 }
 
-func TestChatImagesGoOnTheNewestMessageThatHasThem(t *testing.T) {
+func TestChatImagesGoOnTheLastUserMessage(t *testing.T) {
 	withVision(t, true, true)
 	old, current := pngDataURL(t, 2, 2, false), pngDataURL(t, 3, 3, false)
 	req := openAIRequest{Messages: []openAIMessage{
@@ -78,17 +78,28 @@ func TestChatImagesGoOnTheNewestMessageThatHasThem(t *testing.T) {
 	}}
 	prompt := sentPrompt(t, req, "m")
 	if len(prompt) != 3 || prompt[0].ImagePath != nil || len(prompt[2].ImagePath) != 1 {
-		t.Fatalf("only the newest image message should carry images: %+v", prompt)
+		t.Fatalf("only the newest images should go, on the last user message: %+v", prompt)
 	}
 	if prompt[2].ImagePath[0] != current || prompt[2].Content != "and this?" {
 		t.Fatalf("newest message changed: %+v", prompt[2])
 	}
 
-	// A follow-up without images keeps sending them on the message that had them.
+	// Venice reads imagePath only on the last message, so a follow-up carries them.
 	req.Messages = append(req.Messages, openAIMessage{Role: "assistant", Content: "another one"}, openAIMessage{Role: "user", Content: "which colors?"})
 	prompt = sentPrompt(t, req, "m")
-	if len(prompt[2].ImagePath) != 1 || prompt[4].ImagePath != nil {
-		t.Fatalf("images should stay on their message in a follow-up: %+v", prompt)
+	if prompt[2].ImagePath != nil || len(prompt[4].ImagePath) != 1 || prompt[4].ImagePath[0] != current {
+		t.Fatalf("a follow-up should carry the images: %+v", prompt)
+	}
+
+	// OpenWebUI's memory recall puts a tool round after the user's request.
+	req.Messages = []openAIMessage{
+		{Role: "user", Content: []any{map[string]any{"type": "text", "text": "what is this?"}, imagePart(current)}},
+		{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "fc1", Type: "function", Function: openAIFunctionCall{Name: "recall_memories", Arguments: "{}"}}}},
+		{Role: "tool", ToolCallID: "fc1", Content: "<memory_context>none</memory_context>"},
+	}
+	prompt = sentPrompt(t, req, "m")
+	if last := prompt[len(prompt)-1]; last.Role != "user" || len(last.ImagePath) != 1 || prompt[0].ImagePath != nil {
+		t.Fatalf("after a tool round the images should go on the tool result: %+v", prompt)
 	}
 
 	// An image-only message is sent, with empty text.

@@ -362,7 +362,6 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 	systemParts := make([]string, 0)
 	prompt := make([]map[string]string, 0, len(req.Messages))
 	calls := toolCallsByID(req.Messages)
-	imageEntry := -1
 	for _, message := range req.Messages {
 		content := normalizeContent(message.Content)
 		if message.Role == "system" {
@@ -377,8 +376,8 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 		if len(message.ToolCalls) > 0 {
 			content = strings.TrimSpace(content + "\n\n" + formatAssistantToolCalls(message.ToolCalls))
 		}
-		hasImages := len(imageRefs(message.Content)) > 0
-		if content == "" && !hasImages {
+		// A message of only images stays: its images may be the user's request.
+		if content == "" && len(imageRefs(message.Content)) == 0 {
 			continue
 		}
 		role := message.Role
@@ -394,19 +393,9 @@ func splitMessages(req openAIRequest) (string, []map[string]string) {
 			if content != "" {
 				prompt[last]["content"] += "\n\n" + content
 			}
-			if hasImages {
-				imageEntry = last
-			}
 			continue
 		}
 		prompt = append(prompt, map[string]string{"role": role, "content": content})
-		if hasImages {
-			imageEntry = len(prompt) - 1
-		}
-	}
-	// The newest message with images carries them, as in the web app.
-	if imageEntry >= 0 {
-		prompt[imageEntry][imagePathKey] = ""
 	}
 	if instructions := toolInstructions(req); instructions != "" {
 		systemParts = append(systemParts, instructions)
