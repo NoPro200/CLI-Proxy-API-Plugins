@@ -124,7 +124,7 @@ func (p *Provider) HandleManagementWithHost(ctx context.Context, req pluginapi.M
 		if strings.EqualFold(req.Method, http.MethodPost) {
 			return p.saveLogin(ctx, req, host), nil
 		}
-		return loginFormResponse("", "", strings.TrimSpace(req.Query.Get("state")), ""), nil
+		return loginFormResponse(loginInputFromQuery(req.Query), ""), nil
 	}
 	if isRealtimePath(req.Path) {
 		snapshot := monitor.SnapshotPage(queryInt(req.Query, "page_size", queryInt(req.Query, "rows", 50)), queryInt(req.Query, "page", 1), queryBool(req.Query, "failed"), req.Query.Get("masked") != "0")
@@ -154,7 +154,7 @@ func resourceResponse(req pluginapi.ManagementRequest) pluginapi.ManagementRespo
 	path := strings.TrimRight(strings.TrimSpace(req.Path), "/")
 	switch {
 	case strings.HasSuffix(path, resourceLogin):
-		return loginFormResponse("", "", strings.TrimSpace(req.Query.Get("state")), "")
+		return loginFormResponse(loginInputFromQuery(req.Query), "")
 	case strings.HasSuffix(path, resourceRealtime):
 		return realtimeHTMLResponse()
 	case strings.HasSuffix(path, resourcePath):
@@ -209,65 +209,127 @@ func isRealtimePath(path string) bool {
 		strings.HasSuffix(path, resourceRealtime+".json")
 }
 
+type loginInput struct {
+	Name   string
+	Cookie string
+	State  string
+	// Account is the auth file of an existing account to log in again; empty adds a new account.
+	Account string
+}
+
+func loginInputFromQuery(query url.Values) loginInput {
+	return loginInput{State: strings.TrimSpace(query.Get("state")), Account: strings.TrimSpace(query.Get("account"))}
+}
+
 func (p *Provider) saveLogin(ctx context.Context, req pluginapi.ManagementRequest, host HostClient) pluginapi.ManagementResponse {
-	name, cookie, state, errInput := parseLoginInput(req)
+	in, errInput := parseLoginInput(req)
 	if errInput != nil {
-		return loginFormResponse(name, cookie, state, errInput.Error())
+		return loginFormResponse(in, errInput.Error())
 	}
 	if host == nil || host.HTTPClient() == nil {
-		return loginFormResponse(name, cookie, state, "CLIProxyAPI host callbacks are unavailable for saving Venice auth.")
+		return loginFormResponse(in, "CLIProxyAPI host callbacks are unavailable for saving Venice auth.")
 	}
-	storage := authpkg.Storage{Type: authpkg.StorageType, Cookie: authpkg.NormalizeCookieInput(cookie)}
+	storage := authpkg.Storage{Type: authpkg.StorageType, Cookie: authpkg.NormalizeCookieInput(in.Cookie)}
 	if storage.Cookie == "" || !strings.Contains(storage.Cookie, "__client=") {
-		return loginFormResponse(name, cookie, state, "Venice __client cookie is required.")
+		return loginFormResponse(in, "Venice __client cookie is required.")
 	}
 	if errRefresh := authpkg.RefreshStorage(ctx, host.HTTPClient(), &storage); errRefresh != nil {
-		return loginFormResponse(name, cookie, state, "Venice account validation failed: "+errRefresh.Error())
+		return loginFormResponse(in, "Venice account validation failed: "+errRefresh.Error())
+	}
+	if in.Account != "" {
+		return relogin(ctx, host, in, storage)
 	}
 	auth := authpkg.AuthData("", storage)
 	fileName := auth.FileName
-	if strings.TrimSpace(name) != "" {
-		fileName = loginFileName(name)
+	if in.Name != "" {
+		fileName = loginFileName(in.Name)
 		auth.FileName = fileName
 		auth.ID = fileName
 	}
-	if state != "" {
-		if !authpkg.CompleteLogin(state, auth) {
-			return loginFormResponse(name, "", state, "Venice login session expired. Start Venice Provider Login again.")
+	in.Cookie = ""
+	if in.State != "" {
+		if !authpkg.CompleteLogin(in.State, auth) {
+			return loginFormResponse(in, "Venice login session expired. Start Venice Provider Login again.")
 		}
 		return loginSuccessResponse(storage.Email, fileName)
 	}
 	saved, errSave := host.SaveAuth(ctx, fileName, auth.StorageJSON)
 	if errSave != nil {
-		return loginFormResponse(name, "", state, "Saving Venice auth failed: "+errSave.Error())
+		return loginFormResponse(in, "Saving Venice auth failed: "+errSave.Error())
 	}
 	return loginSuccessResponse(storage.Email, saved.Name)
 }
 
-func parseLoginInput(req pluginapi.ManagementRequest) (string, string, string, error) {
+// relogin puts a fresh session into an existing account's auth file, so the
+// host updates that account instead of adding a second one.
+func relogin(ctx context.Context, host HostClient, in loginInput, fresh authpkg.Storage) pluginapi.ManagementResponse {
+	entries, errList := host.ListAuths(ctx)
+	if errList != nil {
+		return loginFormResponse(in, "Listing Venice accounts failed: "+errList.Error())
+	}
+	var entry *pluginapi.HostAuthFileEntry
+	for i := range entries {
+		if looksLikeVeniceEntry(entries[i]) && (entries[i].Name == in.Account || entries[i].ID == in.Account) {
+			entry = &entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		return loginFormResponse(in, "Venice account "+in.Account+" was not found.")
+	}
+	old, errStorage := storageForEntry(ctx, host, entry.AuthIndex)
+	if errStorage != nil || old == nil {
+		return loginFormResponse(in, "Reading Venice account "+in.Account+" failed.")
+	}
+	if old.Email != "" && fresh.Email != "" && !strings.EqualFold(old.Email, fresh.Email) {
+		return loginFormResponse(in, "This cookie belongs to "+fresh.Email+", not "+old.Email+". Sign in to Venice as "+old.Email+" and copy that cookie.")
+	}
+	// Keep the file's other fields (prefix, settings the host stored); the session fields come from the new cookie.
+	fresh.Raw = old.Raw
+	fresh.Prefix = firstNonEmpty(fresh.Prefix, old.Prefix)
+	saveName := firstNonEmpty(entry.Name, entry.ID)
+	auth := authpkg.AuthData(saveName, fresh)
+	saved, errSave := host.SaveAuth(ctx, saveName, auth.StorageJSON)
+	if errSave != nil {
+		in.Cookie = ""
+		return loginFormResponse(in, "Saving Venice auth failed: "+errSave.Error())
+	}
+	return loginSuccessResponse(firstNonEmpty(fresh.Email, old.Email), saved.Name)
+}
+
+func parseLoginInput(req pluginapi.ManagementRequest) (loginInput, error) {
 	contentType := strings.ToLower(req.Headers.Get("Content-Type"))
 	if strings.Contains(contentType, "application/json") {
 		var payload struct {
-			Name   string `json:"name"`
-			Cookie string `json:"cookie"`
-			State  string `json:"state"`
+			Name    string `json:"name"`
+			Cookie  string `json:"cookie"`
+			State   string `json:"state"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(req.Body, &payload); err != nil {
-			return "", "", "", fmt.Errorf("invalid JSON body")
+			return loginInputFromQuery(req.Query), fmt.Errorf("invalid JSON body")
 		}
-		return strings.TrimSpace(payload.Name), strings.TrimSpace(payload.Cookie), strings.TrimSpace(firstNonEmpty(payload.State, req.Query.Get("state"))), nil
+		return loginInput{
+			Name:    strings.TrimSpace(payload.Name),
+			Cookie:  strings.TrimSpace(payload.Cookie),
+			State:   strings.TrimSpace(firstNonEmpty(payload.State, req.Query.Get("state"))),
+			Account: strings.TrimSpace(firstNonEmpty(payload.Account, req.Query.Get("account"))),
+		}, nil
 	}
 	values, err := url.ParseQuery(string(req.Body))
 	if err != nil {
-		return "", "", "", fmt.Errorf("invalid form body")
+		return loginInputFromQuery(req.Query), fmt.Errorf("invalid form body")
 	}
-	name := strings.TrimSpace(values.Get("name"))
-	cookie := strings.TrimSpace(values.Get("cookie"))
-	state := strings.TrimSpace(firstNonEmpty(values.Get("state"), req.Query.Get("state")))
-	if cookie == "" {
-		return name, cookie, state, fmt.Errorf("paste a Venice __client cookie or Cookie header")
+	in := loginInput{
+		Name:    strings.TrimSpace(values.Get("name")),
+		Cookie:  strings.TrimSpace(values.Get("cookie")),
+		State:   strings.TrimSpace(firstNonEmpty(values.Get("state"), req.Query.Get("state"))),
+		Account: strings.TrimSpace(firstNonEmpty(values.Get("account"), req.Query.Get("account"))),
 	}
-	return name, cookie, state, nil
+	if in.Cookie == "" {
+		return in, fmt.Errorf("paste a Venice __client cookie or Cookie header")
+	}
+	return in, nil
 }
 
 func loginFileName(value string) string {
@@ -290,12 +352,19 @@ func loginFileName(value string) string {
 	return out
 }
 
-func loginFormResponse(name, cookie, state, message string) pluginapi.ManagementResponse {
+func loginFormResponse(in loginInput, message string) pluginapi.ManagementResponse {
 	var body strings.Builder
 	body.WriteString("<!doctype html><html><head><meta charset=\"utf-8\"><title>Venice Login</title>")
 	body.WriteString("<style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:24px;background:#101723;color:#e7eaf1;font-family:system-ui,-apple-system,Segoe UI,sans-serif}.wrap{max-width:980px;margin:0 auto}.panel{border:1px solid #293346;background:#151c2b;border-radius:10px;padding:22px}h1{font-size:22px;margin:0 0 14px}.hint{color:#a9b2c1;margin-bottom:18px;line-height:1.5}.authbox{border:1px dashed #3b465a;background:#232a39;border-radius:8px;padding:16px;margin:16px 0}.authbox .url{font-weight:900;overflow-wrap:anywhere;margin:8px 0 14px}.field{margin-top:14px}label{display:block;font-weight:800;margin-bottom:7px}input,textarea{width:100%;border:1px solid #354156;background:#0c1220;color:#f4f7fb;border-radius:8px;padding:11px;font:inherit}textarea{min-height:210px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}.err{display:inline-block;border:1px solid #7f3131;background:#381b21;color:#ffd5d5;border-radius:999px;padding:7px 11px;margin-bottom:12px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:18px}.btn,.linkbtn{border:1px solid #4776a8;background:#2f94ff;color:white;border-radius:11px;padding:10px 16px;font-weight:900;cursor:pointer;text-decoration:none}.linkbtn{background:#2a3345;color:#e7edf7}.status{margin-top:14px;color:#b8c6d8}.hidden{display:none}</style>")
-	body.WriteString("</head><body><main class=\"wrap\"><section class=\"panel\"><h1>Venice Provider Login</h1>")
-	body.WriteString("<p class=\"hint\">Open Clerk for Venice, sign in if needed, then paste the Clerk `__client` cookie or a full Cookie header here. The plugin validates it, fetches the account email and quota, then saves the auth file.</p>")
+	if in.Account != "" {
+		body.WriteString("</head><body><main class=\"wrap\"><section class=\"panel\"><h1>Venice Re-login</h1>")
+		body.WriteString("<p class=\"hint\">Account: <b>")
+		body.WriteString(html.EscapeString(in.Account))
+		body.WriteString("</b><br>Sign in to Venice as this account, then paste a fresh Clerk `__client` cookie or a full Cookie header here. The plugin checks that the cookie belongs to the same account and updates its auth file in place. Close the browser window afterwards without logging out, because logging out ends the session for CLIProxyAPI too.</p>")
+	} else {
+		body.WriteString("</head><body><main class=\"wrap\"><section class=\"panel\"><h1>Venice Provider Login</h1>")
+		body.WriteString("<p class=\"hint\">Open Clerk for Venice, sign in if needed, then paste the Clerk `__client` cookie or a full Cookie header here. The plugin validates it, fetches the account email and quota, then saves the auth file.</p>")
+	}
 	body.WriteString("<div class=\"authbox\"><div>Authorization URL:</div><div class=\"url\">https://clerk.venice.ai/</div><a class=\"linkbtn\" href=\"https://clerk.venice.ai/\" target=\"_blank\" rel=\"noreferrer\">Open Clerk</a></div>")
 	if strings.TrimSpace(message) != "" {
 		body.WriteString("<div class=\"err\">")
@@ -303,11 +372,19 @@ func loginFormResponse(name, cookie, state, message string) pluginapi.Management
 		body.WriteString("</div>")
 	}
 	body.WriteString("<form id=\"venice-login-form\" method=\"post\" action=\"/v0/management/cpa-plugin-venice-login\"><input type=\"hidden\" name=\"state\" value=\"")
-	body.WriteString(html.EscapeString(state))
-	body.WriteString("\"><div class=\"field\"><label for=\"name\">Name (optional)</label><input id=\"name\" name=\"name\" autocomplete=\"off\" value=\"")
-	body.WriteString(html.EscapeString(name))
-	body.WriteString("\"></div><div class=\"field\"><label for=\"cookie\">Cookie</label><textarea id=\"cookie\" name=\"cookie\" spellcheck=\"false\">")
-	body.WriteString(html.EscapeString(cookie))
+	body.WriteString(html.EscapeString(in.State))
+	body.WriteString("\">")
+	if in.Account != "" {
+		body.WriteString("<input type=\"hidden\" name=\"account\" value=\"")
+		body.WriteString(html.EscapeString(in.Account))
+		body.WriteString("\">")
+	} else {
+		body.WriteString("<div class=\"field\"><label for=\"name\">Name (optional)</label><input id=\"name\" name=\"name\" autocomplete=\"off\" value=\"")
+		body.WriteString(html.EscapeString(in.Name))
+		body.WriteString("\"></div>")
+	}
+	body.WriteString("<div class=\"field\"><label for=\"cookie\">Cookie</label><textarea id=\"cookie\" name=\"cookie\" spellcheck=\"false\">")
+	body.WriteString(html.EscapeString(in.Cookie))
 	body.WriteString("</textarea></div><div id=\"form-status\" class=\"status\"></div><div class=\"actions\"><button class=\"btn\" type=\"submit\">Save Venice Account</button></div></form>")
 	body.WriteString(managementKeyForm)
 	body.WriteString("<script>")
@@ -496,7 +573,7 @@ func queryInt(values url.Values, key string, fallback int) int {
 func htmlResponse(accounts []accountSummary) pluginapi.ManagementResponse {
 	var body strings.Builder
 	body.WriteString("<!doctype html><html><head><meta charset=\"utf-8\"><title>Venice Accounts</title>")
-	body.WriteString("<style>:root{color-scheme:dark}*{box-sizing:border-box}body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;padding:24px;color:#e7eaf1;background:#101723;font-size:14px}.page{max-width:1680px;margin:0 auto}.bar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:18px}.title{display:flex;align-items:center;gap:10px}h1{font-size:18px;line-height:1.2;margin:0;font-weight:800}.count{background:#0f4777;color:#9bd0ff;border-radius:999px;padding:4px 9px;font-weight:800;font-size:12px}.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.seg{display:flex;border-radius:9px;overflow:hidden;background:#1e2634;border:1px solid #293346}.seg a,.seg span{display:flex;align-items:center;gap:8px;padding:8px 13px;color:#9da7b8;font-weight:800;font-size:12px;text-decoration:none}.seg .on{background:#12345a;color:#58a8ff}.btn{border:1px solid #4776a8;background:#213a58;color:#dbeafe;border-radius:12px;padding:8px 13px;font-weight:800;text-decoration:none;white-space:nowrap}.grid{display:grid;grid-template-columns:repeat(4,minmax(260px,1fr));gap:16px}.card{background:#151b2a;border:1px solid #293346;border-radius:9px;padding:17px;min-height:224px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset}.top{display:flex;align-items:center;gap:10px;border-bottom:1px dashed #454b59;padding-bottom:13px;margin-bottom:12px}.pill{background:#2732b5;color:#d9ddff;border-radius:999px;padding:5px 11px;font-weight:800;font-size:12px}.account{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}.muted{color:#8d95a3;font-size:12px}.strong{color:#eef2f8;font-weight:800}.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}.meter{margin-top:11px}.row{display:flex;align-items:center;justify-content:space-between;margin-bottom:5px}.label{font-weight:800}.pct{font-weight:900}.track{height:8px;background:#243b5b;border-radius:999px;overflow:hidden}.fill{height:100%;border-radius:999px;background:#5ec244}.fill.warn{background:#f0a52c}.fill.bad{background:#fb7185}.buttons{display:flex;justify-content:flex-end;gap:8px;margin-top:13px}.mini{border:1px solid #4776a8;background:#243f62;color:#e6edf8;border-radius:999px;padding:8px 14px;font-weight:800;text-decoration:none}details{margin-top:12px}summary{cursor:pointer;color:#9dc9ff;font-weight:800}pre{max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word;background:#0c1220;border:1px solid #2a3447;border-radius:7px;padding:10px;font-size:12px;line-height:1.45}.empty{color:#aeb7c6}@media(max-width:1300px){.grid{grid-template-columns:repeat(3,minmax(260px,1fr))}}@media(max-width:960px){.grid{grid-template-columns:repeat(2,minmax(240px,1fr))}.bar{align-items:flex-start;flex-direction:column}}@media(max-width:620px){body{padding:14px}.grid{grid-template-columns:1fr}}</style>")
+	body.WriteString("<style>:root{color-scheme:dark}*{box-sizing:border-box}body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;padding:24px;color:#e7eaf1;background:#101723;font-size:14px}.page{max-width:1680px;margin:0 auto}.bar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:18px}.title{display:flex;align-items:center;gap:10px}h1{font-size:18px;line-height:1.2;margin:0;font-weight:800}.count{background:#0f4777;color:#9bd0ff;border-radius:999px;padding:4px 9px;font-weight:800;font-size:12px}.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.seg{display:flex;border-radius:9px;overflow:hidden;background:#1e2634;border:1px solid #293346}.seg a,.seg span{display:flex;align-items:center;gap:8px;padding:8px 13px;color:#9da7b8;font-weight:800;font-size:12px;text-decoration:none}.seg .on{background:#12345a;color:#58a8ff}.btn{border:1px solid #4776a8;background:#213a58;color:#dbeafe;border-radius:12px;padding:8px 13px;font-weight:800;text-decoration:none;white-space:nowrap}.grid{display:grid;grid-template-columns:repeat(4,minmax(260px,1fr));gap:16px}.card{background:#151b2a;border:1px solid #293346;border-radius:9px;padding:17px;min-height:224px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset}.top{display:flex;align-items:center;gap:10px;border-bottom:1px dashed #454b59;padding-bottom:13px;margin-bottom:12px}.pill{background:#2732b5;color:#d9ddff;border-radius:999px;padding:5px 11px;font-weight:800;font-size:12px}.account{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}.muted{color:#8d95a3;font-size:12px}.strong{color:#eef2f8;font-weight:800}.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}.meter{margin-top:11px}.row{display:flex;align-items:center;justify-content:space-between;margin-bottom:5px}.label{font-weight:800}.pct{font-weight:900}.track{height:8px;background:#243b5b;border-radius:999px;overflow:hidden}.fill{height:100%;border-radius:999px;background:#5ec244}.fill.warn{background:#f0a52c}.fill.bad{background:#fb7185}.buttons{display:flex;justify-content:flex-end;gap:8px;margin-top:13px}.mini{border:1px solid #4776a8;background:#243f62;color:#e6edf8;border-radius:999px;padding:8px 14px;font-weight:800;text-decoration:none}.problem{margin-top:12px;padding:8px 10px;border:1px solid #7f3131;background:#381b21;color:#ffd5d5;border-radius:8px;font-size:12px;overflow-wrap:anywhere}details{margin-top:12px}summary{cursor:pointer;color:#9dc9ff;font-weight:800}pre{max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word;background:#0c1220;border:1px solid #2a3447;border-radius:7px;padding:10px;font-size:12px;line-height:1.45}.empty{color:#aeb7c6}@media(max-width:1300px){.grid{grid-template-columns:repeat(3,minmax(260px,1fr))}}@media(max-width:960px){.grid{grid-template-columns:repeat(2,minmax(240px,1fr))}.bar{align-items:flex-start;flex-direction:column}}@media(max-width:620px){body{padding:14px}.grid{grid-template-columns:1fr}}</style>")
 	body.WriteString("</head><body><main class=\"page\"><div class=\"bar\"><div class=\"title\"><h1>Venice Quota</h1><span class=\"count\">")
 	body.WriteString(fmt.Sprint(len(accounts)))
 	body.WriteString("</span></div><div class=\"actions\"><div class=\"seg\"><span class=\"on\">Accounts</span><a href=\"realtime\">Realtime</a></div><a class=\"btn\" href=\"?refresh=1\">Refresh all credentials</a></div></div>")
@@ -532,7 +609,14 @@ func htmlResponse(accounts []accountSummary) pluginapi.ManagementResponse {
 		body.WriteString(progressHTML("Monthly credits", credits, creditCap, creditReset))
 		body.WriteString(progressHTML("Conversation limit", conversation, conversationLimitCap, conversationReset))
 		body.WriteString(progressHTML("Image limit", image, imageLimitCap, imageReset))
-		body.WriteString("<div class=\"buttons\"><a class=\"mini\" href=\"?refresh=1\">Refresh Quota</a></div><details><summary>Details</summary><pre>")
+		if problem := accountProblem(account); problem != "" {
+			body.WriteString("<div class=\"problem\">")
+			body.WriteString(html.EscapeString(problem))
+			body.WriteString("</div>")
+		}
+		body.WriteString("<div class=\"buttons\"><a class=\"mini\" href=\"login?account=")
+		body.WriteString(html.EscapeString(url.QueryEscape(firstNonEmpty(account.Name, account.ID))))
+		body.WriteString("\">Re-login</a><a class=\"mini\" href=\"?refresh=1\">Refresh Quota</a></div><details><summary>Details</summary><pre>")
 		body.WriteString(html.EscapeString(string(quota)))
 		body.WriteString("</pre></details></section>")
 	}
@@ -636,6 +720,15 @@ func progressHTML(label string, value float64, cap float64, resetText string) st
 		class,
 		percent,
 	)
+}
+
+// accountProblem is why an account cannot serve requests. The quota keeps the
+// values of the last good refresh, so without this a dead session looks fine.
+func accountProblem(account accountSummary) string {
+	if account.Status != "error" && !account.Unavailable {
+		return ""
+	}
+	return firstNonEmpty(account.StatusMessage, "Unavailable")
 }
 
 func resetCreditsText(account accountSummary) string {

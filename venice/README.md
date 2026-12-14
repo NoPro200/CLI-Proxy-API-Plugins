@@ -113,6 +113,8 @@ CLIProxyAPI serves `/v0/resource/...` pages without the management key, so these
 
 The account data includes email, status, request counts, token expiry, plan, quota, and the time the quota was checked. Cookies and bearer tokens are never returned.
 
+Each account card has a **Re-login** button for an expired Venice session. It opens `/login?account=<auth file>`. The pasted cookie must belong to the same Venice email, and the plugin writes the new session into that account's existing auth file instead of adding a second account. When the account's last refresh failed, the card shows the error. The quota keeps the values of the last good refresh, so this error is the only sign of a dead session.
+
 The host refreshes each Venice account every 10 minutes, which keeps the quota current. Requests renew the short-lived bearer token on their own.
 
 ## Build

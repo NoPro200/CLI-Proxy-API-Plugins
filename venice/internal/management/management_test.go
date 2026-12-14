@@ -250,6 +250,114 @@ func TestLoginPostWithOAuthStateCompletesPollWithoutDirectSave(t *testing.T) {
 	}
 }
 
+func reloginHost(storedEmail string) *fakeHost {
+	return &fakeHost{
+		httpClient: fakeHTTPClient{},
+		entries: []pluginapi.HostAuthFileEntry{{
+			ID:        "kept-name.json",
+			AuthIndex: "auth-1",
+			Name:      "kept-name.json",
+			Provider:  "venice",
+			Status:    "error",
+		}},
+		auths: map[string]json.RawMessage{
+			"auth-1": []byte(`{"type":"venice","email":"` + storedEmail + `","prefix":"p1","note":"keep","cookie":"__client=secret","authorization":"Bearer secret"}`),
+		},
+	}
+}
+
+func postRelogin(t *testing.T, host *fakeHost, account string) pluginapi.ManagementResponse {
+	t.Helper()
+	form := url.Values{}
+	form.Set("account", account)
+	form.Set("cookie", "__client=fresh")
+	resp, err := New().HandleManagementWithHost(context.Background(), pluginapi.ManagementRequest{
+		Method:  http.MethodPost,
+		Path:    "/v0/management/cpa-plugin-venice-login",
+		Headers: http.Header{"Content-Type": []string{"application/x-www-form-urlencoded"}},
+		Body:    []byte(form.Encode()),
+	}, host)
+	if err != nil {
+		t.Fatalf("HandleManagementWithHost error: %v", err)
+	}
+	return resp
+}
+
+func TestReloginUpdatesTheExistingAuthFile(t *testing.T) {
+	host := reloginHost("User@Example.com")
+	resp := postRelogin(t, host, "kept-name.json")
+	if !strings.Contains(string(resp.Body), "Venice account saved") {
+		t.Fatalf("response = %s", string(resp.Body))
+	}
+	// The email-based default name would be user-example.com-venice.json, a second account.
+	if host.savedName != "kept-name.json" {
+		t.Fatalf("savedName = %q", host.savedName)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(host.savedJSON, &saved); err != nil {
+		t.Fatalf("decode saved auth: %v", err)
+	}
+	if saved["cookie"] != "__client=fresh" || saved["authorization"] == "Bearer secret" {
+		t.Fatalf("session not replaced: %#v", saved)
+	}
+	if saved["prefix"] != "p1" || saved["note"] != "keep" {
+		t.Fatalf("other fields lost: %#v", saved)
+	}
+}
+
+func TestReloginRejectsTheCookieOfAnotherAccount(t *testing.T) {
+	host := reloginHost("other@example.com")
+	resp := postRelogin(t, host, "kept-name.json")
+	if host.savedName != "" {
+		t.Fatalf("saved %q for a cookie of another account", host.savedName)
+	}
+	if !strings.Contains(string(resp.Body), "belongs to user@example.com, not other@example.com") {
+		t.Fatalf("response = %s", string(resp.Body))
+	}
+}
+
+func TestReloginOfUnknownAccountSavesNothing(t *testing.T) {
+	host := reloginHost("user@example.com")
+	resp := postRelogin(t, host, "missing.json")
+	if host.savedName != "" || !strings.Contains(string(resp.Body), "was not found") {
+		t.Fatalf("savedName = %q, response = %s", host.savedName, string(resp.Body))
+	}
+}
+
+func TestReloginFormCarriesTheAccount(t *testing.T) {
+	resp, err := New().HandleManagementWithHost(context.Background(), pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/resource/plugins/" + authpkg.PluginID + "/login",
+		Query:  url.Values{"account": []string{"kept-name.json"}},
+	}, &fakeHost{})
+	if err != nil {
+		t.Fatalf("HandleManagementWithHost error: %v", err)
+	}
+	body := string(resp.Body)
+	if !strings.Contains(body, `name="account" value="kept-name.json"`) || strings.Contains(body, `name="name"`) {
+		t.Fatalf("re-login form = %s", body)
+	}
+}
+
+func TestAccountsPageOffersReloginAndShowsTheProblem(t *testing.T) {
+	host := reloginHost("user@example.com")
+	host.entries[0].StatusMessage = "clerk client lookup did not return an active session; log in to Venice again"
+	resp, err := New().HandleManagementWithHost(context.Background(), pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/plugins/venice/accounts",
+	}, host)
+	if err != nil {
+		t.Fatalf("HandleManagementWithHost error: %v", err)
+	}
+	body := string(resp.Body)
+	if !strings.Contains(body, `href="login?account=kept-name.json"`) || !strings.Contains(body, "log in to Venice again") {
+		t.Fatalf("accounts page = %s", body)
+	}
+	if containsSecret(body) {
+		t.Fatalf("accounts page leaked secrets: %s", body)
+	}
+}
+
 func TestCreditQuotaUsesAvailableCreditsAndRefillTime(t *testing.T) {
 	quota := map[string]any{
 		"bundledCreditsUsage": map[string]any{
